@@ -1,4 +1,5 @@
 import type { Env } from '../types';
+import { isCrossRequestPromiseError } from './cross-request';
 
 /**
  * Memoización por isolate de artefactos KV compartida por emt-cache y crtm-cache: la clave
@@ -45,9 +46,12 @@ export function getCachedJSON<T>(
  * Igual que getCachedJSON, pero sobre la clave DEL MEMO (solo los artefactos multi-MB):
  * la PROMESA se memoiza por binding — single-flight: N peticiones concurrentes al expirar
  * el TTL comparten una sola lectura KV + un solo parse — y un fallo se expulsa del memo
- * (`pending.catch`): reintento inmediato, nunca queda memoizado ttlMs.
+ * (`pending.catch`): reintento inmediato, nunca queda memoizado ttlMs. Si la promesa
+ * memoizada es un zombi del runtime (creada en una petición que terminó antes de
+ * resolverse, ver cross-request.ts), se expulsa y se reintenta YA con una lectura fresca
+ * bajo ESTA petición: sin la guarda, el isolate queda envenenado hasta su expulsión.
  */
-export function getCachedArtifact<T>(
+export async function getCachedArtifact<T>(
   env: Env,
   memo: ArtifactMemo<T>,
   fetcher: (env: Env) => Promise<T>,
@@ -55,7 +59,12 @@ export function getCachedArtifact<T>(
 ): Promise<T> {
   const hit = memo.entries.get(env.EMT_CACHE);
   if (hit && hit.expiresAt > Date.now()) {
-    return hit.value;
+    try {
+      return await hit.value;
+    } catch (error) {
+      if (!isCrossRequestPromiseError(error)) throw error;
+      memo.entries.delete(env.EMT_CACHE);
+    }
   }
   // la promesa entra en el memo ANTES de resolverse: las concurrentes llegan al hit
   const pending = getCachedJSON(env, memo.key, fetcher, parse);

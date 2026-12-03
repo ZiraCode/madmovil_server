@@ -1,6 +1,7 @@
 import type { Env } from '../types';
 import type { CRTMNetwork } from '../types/crtm-data';
 import { CRTM_CONFIG } from './config';
+import { CROSS_REQUEST_PROMISE_MESSAGE, isCrossRequestPromiseError } from './cross-request';
 import { asArray } from './text-utils';
 
 // API no documentada del widget oficial del CRTM (www.crtm.es/widgets/): tablón de próximas
@@ -206,6 +207,25 @@ async function fetchWidgetStopTimes(widgetStopCode: string): Promise<WidgetStopT
   }
 }
 
+function startStopTimesRefresh(widgetStopCode: string): Promise<WidgetStopTimes | null> {
+  const pending = fetchWidgetStopTimes(widgetStopCode)
+    .then((snapshot) => {
+      if (snapshot) {
+        stopTimesFailures.delete(widgetStopCode);
+        stopTimesCache.set(widgetStopCode, { snapshot, fetchedAtMs: snapshot.fetchedAtMs });
+      } else {
+        stopTimesFailures.set(widgetStopCode, Date.now());
+      }
+      pruneStopTimesCache();
+      return snapshot;
+    })
+    .finally(() => {
+      stopTimesInflight.delete(widgetStopCode);
+    });
+  stopTimesInflight.set(widgetStopCode, pending);
+  return pending;
+}
+
 /**
  * Tablón del widget para un codStop (<mode>_<code>), cacheado por isolate.
  * null = widget no disponible (el llamador sirve el tablón teórico con realtime.available false)
@@ -219,25 +239,20 @@ export async function getWidgetStopTimes(widgetStopCode: string): Promise<Widget
   if (failedAt !== undefined && Date.now() - failedAt < CRTM_CONFIG.WIDGET.CACHE_TTL_MS) {
     return null;
   }
-  let inflight = stopTimesInflight.get(widgetStopCode);
-  if (!inflight) {
-    inflight = fetchWidgetStopTimes(widgetStopCode)
-      .then((snapshot) => {
-        if (snapshot) {
-          stopTimesFailures.delete(widgetStopCode);
-          stopTimesCache.set(widgetStopCode, { snapshot, fetchedAtMs: snapshot.fetchedAtMs });
-        } else {
-          stopTimesFailures.set(widgetStopCode, Date.now());
-        }
-        pruneStopTimesCache();
-        return snapshot;
-      })
-      .finally(() => {
-        stopTimesInflight.delete(widgetStopCode);
-      });
-    stopTimesInflight.set(widgetStopCode, inflight);
+  let pending = stopTimesInflight.get(widgetStopCode);
+  if (!pending) pending = startStopTimesRefresh(widgetStopCode);
+  try {
+    return await pending;
+  } catch (error) {
+    // fetchWidgetStopTimes nunca rechaza: un rechazo del inflight solo puede ser la
+    // promesa zombi del runtime (petición creadora terminada sin resolver — el cliente
+    // abortó el fetch del board o recargó — ver cross-request.ts). Limpieza + reintento
+    // con fetch fresco bajo ESTA petición: el isolate se desintoxica para esta parada
+    // (hallazgo 2026-12-03: sin esta guarda quedaba envenenado y servía 500s por siempre)
+    if (!isCrossRequestPromiseError(error)) throw error;
+    stopTimesInflight.delete(widgetStopCode);
+    return startStopTimesRefresh(widgetStopCode);
   }
-  return inflight;
 }
 
 export function isWidgetStopTimesFresh(snapshot: WidgetStopTimes): boolean {
@@ -343,4 +358,14 @@ export function __resetWidgetCache(): void {
   stopTimesCache.clear();
   stopTimesInflight.clear();
   stopTimesFailures.clear();
+}
+
+// Inyección para tests de la guarda anti-zombi (cross-request): simula una promesa
+// inflight creada en una petición que terminó sin resolver
+export function __poisonStopTimesInflight(widgetStopCode: string): void {
+  const zombie: Promise<WidgetStopTimes | null> = Promise.reject(
+    new Error(CROSS_REQUEST_PROMISE_MESSAGE),
+  );
+  zombie.catch(() => {});
+  stopTimesInflight.set(widgetStopCode, zombie);
 }

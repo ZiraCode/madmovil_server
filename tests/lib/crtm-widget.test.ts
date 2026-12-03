@@ -5,6 +5,7 @@ import {
   isWidgetStopTimesFresh,
   resolveWidgetStopCodes,
   __resetWidgetCache,
+  __poisonStopTimesInflight,
 } from '../../src/lib/crtm-widget';
 import {
   CRTM_TEST_NOW,
@@ -345,5 +346,52 @@ describe('crtm-widget: resolveWidgetStopCodes', () => {
 
     await expect(resolveWidgetStopCodes(mockEnv(kv), 'r_18000')).resolves.toEqual([]);
     await expect(resolveWidgetStopCodes(mockEnv(kv), 'abc')).resolves.toEqual([]);
+  });
+});
+
+// Hallazgo 2026-12-03: el board aborta su fetch anterior y el usuario recarga; si el
+// cliente se desconecta con el fetch al widget pendiente, la promesa inflight memoizada
+// queda zombi para el runtime ("This promise was created by a request that has since
+// ended") y su .finally de limpieza nunca corre: CADA petición posterior de esa parada en
+// ese isolate devolvía 500. La guarda limpia el inflight y re-fetchea bajo la petición viva.
+describe('getWidgetStopTimes: auto-curación de inflight zombi (cross-request)', () => {
+  beforeEach(() => {
+    vi.setSystemTime(new Date(CRTM_TEST_NOW));
+    __resetWidgetCache();
+  });
+
+  afterEach(() => {
+    __resetWidgetCache();
+    vi.unstubAllGlobals();
+  });
+
+  it('un inflight zombi se limpia y se re-fetchea; el isolate queda sano para la parada', async () => {
+    const fetchMock = widgetFetchMock();
+    vi.stubGlobal('fetch', fetchMock);
+    __poisonStopTimesInflight('8_09568');
+
+    const snapshot = await getWidgetStopTimes('8_09568');
+
+    expect(snapshot).not.toBeNull();
+    expect(snapshot!.arrivals.length).toBeGreaterThan(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1); // el zombi no gastó fetch: solo el reintento
+
+    // el reintento pobló la caché del isolate: la siguiente llamada sale del hit, sin fetch
+    await getWidgetStopTimes('8_09568');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('una parada con inflight sano no se ve afectada por el zombi de otra', async () => {
+    const fetchMock = widgetFetchMock();
+    vi.stubGlobal('fetch', fetchMock);
+    __poisonStopTimesInflight('9_08712');
+
+    const sanas = await Promise.all([
+      getWidgetStopTimes('8_09568'),
+      getWidgetStopTimes('9_08712'), // zombi → limpia y reintenta
+    ]);
+
+    expect(sanas[0]).not.toBeNull();
+    expect(sanas[1]).not.toBeNull();
   });
 });
