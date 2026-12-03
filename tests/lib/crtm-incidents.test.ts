@@ -6,6 +6,7 @@ import {
   resolveIncidentStopCode,
   getCercaniasIncidents,
   __resetIncidentsInflight,
+  __poisonIncidentsInflight,
   CRTMIncidentsUnavailableError,
 } from '../../src/lib/crtm-incidents';
 import { crtmCercaniasIncidentsFixture } from '../fixtures/crtm';
@@ -229,5 +230,29 @@ describe('getCercaniasIncidents', () => {
       CRTMIncidentsUnavailableError,
     );
     expect(kvError.putCalls).toHaveLength(0);
+  });
+
+  it('auto-curación de inflight zombi (cross-request): limpia y reintenta con fetch fresco', async () => {
+    // hallazgo 2026-12-03: una promesa creada en una petición que terminó sin resolver
+    // ("This promise was created by a request that has since ended") envenenaba el
+    // isolate; la guarda discrimina (el rechazo LEGÍTIMO CRTMIncidentsUnavailableError
+    // sigue propagándose) y reintenta bajo la petición viva
+    const kv = mockKV();
+    const env = mockEnv(kv);
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(crtmCercaniasIncidentsFixture()), { status: 200 }),
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    __poisonIncidentsInflight();
+
+    const incidents = await getCercaniasIncidents(env);
+
+    expect(incidents).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1); // el zombi no gastó fetch: solo el reintento
+    expect(kv.putCalls).toHaveLength(1); // y el reintento cacheó con su TTL
   });
 });

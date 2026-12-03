@@ -1,6 +1,7 @@
 import type { Env } from '../types';
 import type { CRTMStop } from '../types/crtm-data';
 import { CRTM_CONFIG } from './config';
+import { CROSS_REQUEST_PROMISE_MESSAGE, isCrossRequestPromiseError } from './cross-request';
 import { normalizeText, asArray, nameTokens } from './text-utils';
 
 // Incidencias de cercanías del widget oficial del CRTM (GetIncidentsAffectations.php?mode=5,
@@ -137,6 +138,14 @@ async function fetchAndCacheIncidents(env: Env): Promise<CercaniasIncident[]> {
 
 let inflight: Promise<CercaniasIncident[]> | null = null;
 
+function startIncidentsRefresh(env: Env): Promise<CercaniasIncident[]> {
+  const pending = fetchAndCacheIncidents(env).finally(() => {
+    inflight = null;
+  });
+  inflight = pending;
+  return pending;
+}
+
 /**
  * Incidencias de cercanías del widget, cacheadas en KV (TTL 30 min) + single-flight del fetch
  * @throws CRTMIncidentsUnavailableError widget caído sin caché válida
@@ -144,15 +153,30 @@ let inflight: Promise<CercaniasIncident[]> | null = null;
 export async function getCercaniasIncidents(env: Env): Promise<CercaniasIncident[]> {
   const cached = await readCachedIncidents(env);
   if (cached !== null) return cached;
-  if (inflight === null) {
-    inflight = fetchAndCacheIncidents(env).finally(() => {
-      inflight = null;
-    });
+  let pending = inflight;
+  if (pending === null) pending = startIncidentsRefresh(env);
+  try {
+    return await pending;
+  } catch (error) {
+    // rechazo legítimo (CRTMIncidentsUnavailableError) se propaga; la promesa zombi del
+    // runtime (petición creadora terminada sin resolver, ver cross-request.ts) se limpia
+    // y reintenta bajo ESTA petición — sin la guarda, el isolate queda envenenado (2026-12-03)
+    if (!isCrossRequestPromiseError(error)) throw error;
+    inflight = null;
+    return startIncidentsRefresh(env);
   }
-  return inflight;
 }
 
 // Limpieza para tests
 export function __resetIncidentsInflight(): void {
   inflight = null;
+}
+
+// Inyección para tests de la guarda anti-zombi (cross-request)
+export function __poisonIncidentsInflight(): void {
+  const zombie: Promise<CercaniasIncident[]> = Promise.reject(
+    new Error(CROSS_REQUEST_PROMISE_MESSAGE),
+  );
+  zombie.catch(() => {});
+  inflight = zombie;
 }

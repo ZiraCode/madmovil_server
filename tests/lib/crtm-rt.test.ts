@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CRTM_CONFIG } from '../../src/lib/config';
 import {
   __resetRealtimeCache,
+  __poisonRealtimeInflight,
   getMadridRealtime,
   isRealtimeFresh,
   parsePlatformLabel,
@@ -205,6 +206,25 @@ describe('getMadridRealtime', () => {
     const rt = await getMadridRealtime();
 
     expect(rt!.byTripId.get('1041L19791C5')!.delaySec).toBe(300);
+  });
+
+  it('auto-curación de inflight zombi (cross-request): limpia y re-intenta con fetch fresco', async () => {
+    const fetchMock = rtFetchMock();
+    vi.stubGlobal('fetch', fetchMock);
+    // simula una promesa creada en una petición que terminó sin resolver (cliente
+    // desconectado con el feed pendiente): sin la guarda, este isolate 500earía para
+    // siempre en cada arrivals de cercanías (hallazgo 2026-12-03)
+    __poisonRealtimeInflight();
+
+    const rt = await getMadridRealtime();
+
+    expect(rt).not.toBeNull();
+    expect(rt!.byTripId.size).toBe(6);
+    expect(fetchMock).toHaveBeenCalledTimes(2); // TU + VP del reintento; el zombi no gastó fetch
+
+    // y el reintento pobló la caché: la siguiente llamada sale del hit
+    await getMadridRealtime();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
 

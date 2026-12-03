@@ -8,6 +8,7 @@ import type {
 } from '../types/crtm-data';
 import { widgetDestinations, type WidgetDestinations } from './crtm-schedule';
 import { CRTM_CONFIG } from './config';
+import { CROSS_REQUEST_PROMISE_MESSAGE, isCrossRequestPromiseError } from './cross-request';
 import { getCachedArtifact, createArtifactMemo } from './kv-cache';
 
 export class CRTMDataUnavailableError extends Error {
@@ -193,11 +194,19 @@ function newLineDocEntry(env: Env, routeId: string, store: LineDocMemoStore): Li
   return entry;
 }
 
-function getLineDoc(env: Env, routeId: string): Promise<CRTMLineDoc | null> {
+async function getLineDoc(env: Env, routeId: string): Promise<CRTMLineDoc | null> {
   const store = lineDocMemoStore(env);
   const hit = store.entries.get(routeId);
   if (hit && hit.expiresAt > Date.now()) {
-    return hit.value;
+    try {
+      return await hit.value;
+    } catch (error) {
+      // Promesa zombi del runtime (petición creadora terminada sin resolver, ver
+      // cross-request.ts): expulsión del memo y reintento con lectura fresca bajo ESTA
+      // petición — sin la guarda, el isolate queda envenenado por routeId (2026-12-03)
+      if (!isCrossRequestPromiseError(error)) throw error;
+      evictLineDoc(store, routeId);
+    }
   }
   const entry = newLineDocEntry(env, routeId, store);
   // sustituye una expirada que aún ocupe la clave (su promesa en vuelo ya no es de nadie:
@@ -205,6 +214,16 @@ function getLineDoc(env: Env, routeId: string): Promise<CRTMLineDoc | null> {
   evictLineDoc(store, routeId);
   store.entries.set(routeId, entry);
   return entry.value;
+}
+
+// Inyección para tests de la guarda anti-zombi del memo de docs (cross-request)
+export function __poisonLineDocMemo(env: Env, routeId: string): void {
+  const store = lineDocMemoStore(env);
+  const zombie: Promise<CRTMLineDoc | null> = Promise.reject(
+    new Error(CROSS_REQUEST_PROMISE_MESSAGE),
+  );
+  zombie.catch(() => {});
+  store.entries.set(routeId, { value: zombie, expiresAt: Date.now() + 60_000, bytes: 0 });
 }
 
 /**

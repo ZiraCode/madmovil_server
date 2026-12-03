@@ -1,4 +1,5 @@
 import { CRTM_CONFIG } from './config';
+import { CROSS_REQUEST_PROMISE_MESSAGE, isCrossRequestPromiseError } from './cross-request';
 
 // GTFS-RT oficial de Renfe (data.renfe.com, CC BY 4.0, refresco ~20 s): feeds NACIONALES
 // en JSON (mapping camelCase del protobuf). Se filtran a Madrid (núcleo 10) por tripId:
@@ -210,6 +211,24 @@ async function refresh(): Promise<RenfeRealtime | null> {
   return built;
 }
 
+function startRealtimeRefresh(): Promise<RenfeRealtime | null> {
+  const pending = refresh()
+    .then((result) => {
+      if (result) {
+        cache = result;
+        lastFailureAt = 0;
+      } else {
+        lastFailureAt = Date.now();
+      }
+      return result;
+    })
+    .finally(() => {
+      inflight = null;
+    });
+  inflight = pending;
+  return pending;
+}
+
 /**
  * Tiempo real de Cercanías Madrid (GTFS-RT de Renfe, núcleo 10), cacheado por isolate.
  * null = feed no disponible (el llamador sirve el tablón teórico con realtime.available false)
@@ -221,22 +240,18 @@ export async function getMadridRealtime(): Promise<RenfeRealtime | null> {
   if (lastFailureAt !== 0 && Date.now() - lastFailureAt < CRTM_CONFIG.RT.CACHE_TTL_MS) {
     return null;
   }
-  if (!inflight) {
-    inflight = refresh()
-      .then((result) => {
-        if (result) {
-          cache = result;
-          lastFailureAt = 0;
-        } else {
-          lastFailureAt = Date.now();
-        }
-        return result;
-      })
-      .finally(() => {
-        inflight = null;
-      });
+  if (!inflight) startRealtimeRefresh();
+  try {
+    return await inflight;
+  } catch (error) {
+    // refresh() nunca rechaza: un rechazo del inflight solo puede ser la promesa zombi
+    // del runtime (petición creadora terminada antes de resolver, ver cross-request.ts).
+    // Se limpia y se reintenta con fetch fresco bajo ESTA petición — el isolate se
+    // desintoxica solo (hallazgo 2026-12-03)
+    if (!isCrossRequestPromiseError(error)) throw error;
+    inflight = null;
+    return startRealtimeRefresh();
   }
-  return inflight;
 }
 
 export function isRealtimeFresh(rt: RenfeRealtime): boolean {
@@ -255,4 +270,14 @@ export function __resetRealtimeCache(): void {
   cache = null;
   inflight = null;
   lastFailureAt = 0;
+}
+
+// Inyección para tests de la guarda anti-zombi (cross-request): simula una promesa
+// inflight creada en una petición que terminó sin resolver
+export function __poisonRealtimeInflight(): void {
+  const zombie: Promise<RenfeRealtime | null> = Promise.reject(
+    new Error(CROSS_REQUEST_PROMISE_MESSAGE),
+  );
+  zombie.catch(() => {});
+  inflight = zombie;
 }

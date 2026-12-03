@@ -4,6 +4,7 @@ import {
   getCRTMLinesAll,
   getCRTMStopLineDocs,
   CRTMDataUnavailableError,
+  __poisonLineDocMemo,
 } from '../../src/lib/crtm-cache';
 import { CRTM_CONFIG } from '../../src/lib/config';
 import { mockEnv, mockKV } from '../helpers/mock-kv';
@@ -293,5 +294,27 @@ describe('memo por isolate de docs de línea (S2: TTL corto + techo de bytes FIF
     await expect(getCRTMStopLineDocs(env, stop)).resolves.toHaveLength(0);
 
     expect(kv.getCalls.filter((k) => k === key('8__A_____'))).toHaveLength(1);
+  });
+
+  it('auto-curación de promesa memoizada zombi (cross-request): expulsa y relee bajo la petición viva', async () => {
+    // hallazgo 2026-12-03: una promesa creada en una petición que terminó sin resolver
+    // ("This promise was created by a request that has since ended") nunca corre su
+    // .catch de expulsión y envenena el isolate por routeId: cada schedule/arrivals que
+    // la espera devolvía 500. La guarda expulsa el memo y reintenta YA
+    const doc = lineDoc('8__421___', '421');
+    const { env, kv } = envLineDocs([
+      { routeId: '8__421___', label: '421', raw: JSON.stringify(doc) },
+    ]);
+    const stop = stopOf(['421']);
+    __poisonLineDocMemo(env, '8__421___');
+
+    const docs = await getCRTMStopLineDocs(env, stop);
+
+    expect(docs).toHaveLength(1);
+    expect(docs[0].routeId).toBe('8__421___');
+    // el memo quedó saneado con la promesa viva: la siguiente llamada no relee KV
+    const reads = kv.getCalls.filter((k) => k === key('8__421___')).length;
+    await getCRTMStopLineDocs(env, stop);
+    expect(kv.getCalls.filter((k) => k === key('8__421___'))).toHaveLength(reads);
   });
 });
