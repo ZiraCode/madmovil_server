@@ -82,6 +82,29 @@ serves it with attribution under their terms:
 | **EMT Madrid** ([openapi.emtmadrid.es](https://openapi.emtmadrid.es)) | City bus: stops, lines, timetables, real-time arrivals, incidents | Requires your own credentials from EMT's developer portal; their OpenAPI spec is **not** redistributed here |
 | **CRTM** | GTFS for interurban, urban, Metro Ligero and Metro (public ArcGIS Online items, CRTM's LDA license); real time for bus/ML/metro and Cercanías incidents (CRTM's official widget) | Attribution included in `/crtm/status` and in every response that uses the widget |
 | **Renfe Cercanías** | Official GTFS-RT (CC BY 4.0) and static GTFS via the [NAP](https://nap.transportes.gob.es) (dataset 929) | CC BY 4.0 attribution in real-time responses |
+| **OpenStreetMap + [Protomaps](https://protomaps.com)** | Base map tiles for the apps (self-hosted on R2, `tiles.madmovil.es`) | `© OpenStreetMap contributors` (ODbL) · fonts under SIL OFL · sprites derived from tangrams (MIT) |
+
+## Map tiles
+
+The Android app (and optionally the web) renders maps with a **self-hosted PMTiles extract**
+of the Protomaps daily build, clipped to the Madrid region and served straight from an R2
+bucket — no third-party tile server, no per-user leakage to external hosts.
+
+`node scripts/build-tiles.mjs` (run it in this repo) produces, in `tiles-dist/`:
+
+- `madrid-<YYYYMMDD>.pmtiles` — Protomaps extract (bbox of the Comunidad de Madrid, maxzoom 15;
+  ~121 MB measured in 2026-12), downloaded by byte ranges only
+- `styles/light.json` + `styles/dark.json` — MapLibre styles (Spanish labels) pointing to
+  `https://tiles.madmovil.es` with the `pmtiles://` scheme
+- `fonts/` (only the glyph stacks the styles use) and `sprites/` — copied from
+  `protomaps/basemaps-assets`, licenses included
+
+Flags: `--upload` (pushes everything to the R2 bucket `madmovil-tiles` via the REST API,
+needs `CLOUDFLARE_API_TOKEN` with R2 Storage:Edit), `--date=YYYYMMDD`, `--maxzoom`, `--bbox`,
+`--skip-extract` / `--skip-assets` to reuse what's already in `tiles-dist/`. The `pmtiles` CLI
+is auto-downloaded to `scripts/.tools/` if missing. Refreshing the map is re-running the
+script and uploading: the dated filename makes the old file disposable, and the styles carry
+the new URL.
 
 ## Requirements
 
@@ -129,6 +152,7 @@ Actions); it is not a worker secret.
 | Storage | Workers KV (cache and favorites vault) · R2 (route geometries) |
 | Quality | Vitest (unit, library and route tests) · Biome (lint and format) |
 | Data pipeline | `scripts/crtm-ingest.mjs` — GTFS ingest to KV + R2 (Node 22, zero dependencies), daily refresh via GitHub Actions |
+| Map tiles | `scripts/build-tiles.mjs` — PMTiles extract of Protomaps + MapLibre styles for the self-hosted basemap (R2) |
 
 ## Development
 

@@ -1271,6 +1271,167 @@ describe('rate limiting: bypass X-SSR-Key para el SSR propio (W1)', () => {
   });
 });
 
+describe('rate limiting: límite por dispositivo de la app Android (CGNAT)', () => {
+  const APP_UA = 'MadMovil-Android/1.0';
+  const DEVICE_A = '0f8a2b31-9c4d-4e5f-8a9b-1c2d3e4f5a6b';
+  const DEVICE_B = '7e1c2d3f-4a5b-4c6d-9e0f-1a2b3c4d5e6f';
+  const DEVICE_C = '9a3b5c7d-1e2f-4a3b-8c9d-0e1f2a3b4c5d';
+
+  function envWithDevice(limit: number, appIpLimit?: number) {
+    const kv = mockKV();
+    const stops = [
+      {
+        stopId: '123',
+        name: 'Plaza de España',
+        coordinates: { latitude: 1, longitude: 2 },
+        lines: ['1'],
+      },
+    ];
+    kv.set(EMT_CONFIG.CACHE_KEYS.STOPS_ALL, JSON.stringify(stops));
+    kv.set(
+      EMT_CONFIG.CACHE_KEYS.LINES_ALL,
+      JSON.stringify([{ lineId: '001', label: '1', nameA: 'A', nameB: 'B' }]),
+    );
+    kv.set(CRTM_CONFIG.CACHE_KEYS.META, JSON.stringify(crtmMetaFixture()));
+    const limiter = mockRateLimiter(limit);
+    const env = mockEnv(kv, limiter);
+    if (appIpLimit !== undefined) {
+      env.RATE_LIMITER_APP_IP = mockRateLimiter(appIpLimit);
+    }
+    return { env, limiter };
+  }
+
+  function appHeaders(deviceId: string) {
+    return { 'user-agent': APP_UA, 'x-device-id': deviceId, 'cf-connecting-ip': '88.77.66.55' };
+  }
+
+  it('con UA de app + X-Device-Id válidos la clave es grupo:dev:<uuid> y no grupo:ip', async () => {
+    const { env, limiter } = envWithDevice(10);
+
+    await app.request('/stops/search?stopId=123', { headers: appHeaders(DEVICE_A) }, env);
+
+    expect(limiter.calls).toEqual([`stops:dev:${DEVICE_A}`]);
+  });
+
+  it('dos dispositivos tras la misma IP (CGNAT) no comparten límite entre sí', async () => {
+    const { env } = envWithDevice(1);
+
+    const first = await app.request(
+      '/stops/search?stopId=123',
+      { headers: appHeaders(DEVICE_A) },
+      env,
+    );
+    const second = await app.request(
+      '/stops/search?stopId=123',
+      { headers: appHeaders(DEVICE_B) },
+      env,
+    );
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+  });
+
+  it('agotado el límite del dispositivo → 429 con Retry-After 60', async () => {
+    const { env } = envWithDevice(1);
+
+    const first = await app.request(
+      '/stops/search?stopId=123',
+      { headers: appHeaders(DEVICE_A) },
+      env,
+    );
+    const second = await app.request(
+      '/stops/search?stopId=123',
+      { headers: appHeaders(DEVICE_A) },
+      env,
+    );
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(429);
+    expect(second.headers.get('Retry-After')).toBe('60');
+  });
+
+  it('tope por IP de la app: rotar UUIDs desde la misma IP choca con RATE_LIMITER_APP_IP', async () => {
+    const { env } = envWithDevice(100, 2);
+
+    const first = await app.request(
+      '/stops/search?stopId=123',
+      { headers: appHeaders(DEVICE_A) },
+      env,
+    );
+    const second = await app.request(
+      '/stops/search?stopId=123',
+      { headers: appHeaders(DEVICE_B) },
+      env,
+    );
+    const third = await app.request(
+      '/stops/search?stopId=123',
+      { headers: appHeaders(DEVICE_C) },
+      env,
+    );
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(third.status).toBe(429);
+    const appIpLimiter = env.RATE_LIMITER_APP_IP as RateLimit & { calls: string[] };
+    expect(appIpLimiter.calls).toHaveLength(3);
+    expect(appIpLimiter.calls.every((key) => key === 'stops:appip:88.77.66.55')).toBe(true);
+  });
+
+  it('fail-open sin binding RATE_LIMITER_APP_IP: solo aplica el límite por dispositivo', async () => {
+    const { env, limiter } = envWithDevice(10);
+
+    await app.request('/stops/search?stopId=123', { headers: appHeaders(DEVICE_A) }, env);
+
+    expect(env.RATE_LIMITER_APP_IP).toBeUndefined();
+    expect(limiter.calls).toEqual([`stops:dev:${DEVICE_A}`]);
+  });
+
+  it('X-Device-Id mal formado con UA de app → límite por IP como siempre', async () => {
+    const { env, limiter } = envWithDevice(10);
+
+    await app.request('/stops/search?stopId=123', { headers: appHeaders('no-soy-un-uuid') }, env);
+
+    expect(limiter.calls).toEqual(['stops:88.77.66.55']);
+  });
+
+  it('X-Device-Id válido con UA que no es de la app → límite por IP (la cabecera sola no basta)', async () => {
+    const { env, limiter } = envWithDevice(10);
+
+    await app.request(
+      '/stops/search?stopId=123',
+      { headers: { 'x-device-id': DEVICE_A, 'cf-connecting-ip': '88.77.66.55' } },
+      env,
+    );
+
+    expect(limiter.calls).toEqual(['stops:88.77.66.55']);
+  });
+
+  it('VAULT_CREATE_LIMITER del POST sigue por IP aunque lleguen cabeceras de la app', async () => {
+    const { env, limiter } = envWithDevice(100);
+    env.VAULT_CREATE_LIMITER = mockRateLimiter(1);
+    const createLimiter = env.VAULT_CREATE_LIMITER as RateLimit & { calls: string[] };
+
+    const first = await app.request(
+      '/api/favorites/vault',
+      { method: 'POST', headers: appHeaders(DEVICE_A) },
+      env,
+    );
+    const second = await app.request(
+      '/api/favorites/vault',
+      { method: 'POST', headers: appHeaders(DEVICE_A) },
+      env,
+    );
+
+    // El primer POST pasa los limitadores y muere en el handler (401 sin Authorization);
+    // el segundo lo corta el VAULT_CREATE_LIMITER por IP (ambas llamadas consumen unidad)
+    expect(first.status).toBe(401);
+    expect(second.status).toBe(429);
+    expect(createLimiter.calls).toEqual(['vault-create:88.77.66.55', 'vault-create:88.77.66.55']);
+    // El grupo general del vault SÍ va por dispositivo (CGNAT también afecta al GET de sync)
+    expect(limiter.calls).toContain(`vault:dev:${DEVICE_A}`);
+  });
+});
+
 describe('GET /stops/detail/:stopId', () => {
   it('devuelve 400 con stopId no numérico', async () => {
     const res = await app.request('/stops/detail/abc', {}, mockEnv());

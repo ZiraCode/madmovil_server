@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { Env } from '../types';
-import type { CRTMStop } from '../types/crtm-data';
+import type { CRTMNetwork, CRTMStop } from '../types/crtm-data';
 import {
   getCRTMStops,
   getCRTMLinesAll,
@@ -36,6 +36,7 @@ import { stopNameIndex, stopIndex, noScheduleSummary, noScheduleMessage } from '
 import { madridWallClock, dateWithinWindow, formatYmd } from '../lib/date-utils';
 import { CRTM_CONFIG, CRTM_PATTERNS } from '../lib/config';
 import { parseNearbyQuery, nearbyResponse } from '../lib/nearby';
+import { buildNetworksByLabel, crtmStopNetworks } from '../lib/search';
 const CRTM_ATTRIBUTION =
   '© Consorcio Regional de Transportes de Madrid (CRTM) · Cercanías: Renfe (datos del NAP, nap.transportes.gob.es) · Tiempo real: Renfe GTFS-RT (CC BY 4.0, data.renfe.com) y widget oficial del CRTM (www.crtm.es)';
 const INCIDENTS_ATTRIBUTION = 'Incidencias: widget oficial del CRTM (www.crtm.es)';
@@ -199,7 +200,11 @@ crtm.get('/stops/search', async (c) => {
 
 /**
  * GET /crtm/stops/nearby?lat=&lon=&radius=
- * Paradas dentro de un radio ordenadas por distancia (haversine sobre crtm:stops:all)
+ * Paradas dentro de un radio ordenadas por distancia (haversine sobre crtm:stops:all).
+ * Cada parada lleva `networks` (mismo cálculo que /search: r_/4_/10_ por prefijo de código,
+ * bus por sus labels contra lines:all restringido a interurban/urban) para que la UI pueda
+ * pintar el badge de red sin otra llamada; sin lines:all (caída parcial) las de bus salen
+ * con networks vacío — degradación suave, no 503 (ANDROID_PETICIONES.md #4)
  */
 crtm.get('/stops/nearby', async (c) => {
   try {
@@ -207,6 +212,11 @@ crtm.get('/stops/nearby', async (c) => {
     if (query instanceof Response) return query;
 
     const allStops = await getCRTMStops(c.env);
+    // lines:all es memoizado por isolate: aquí solo se paga la primera vez
+    const crtmLines = await getCRTMLinesAll(c.env).catch(() => null);
+    const networksByLabel: Map<string, CRTMNetwork[]> = crtmLines
+      ? buildNetworksByLabel(crtmLines.lines)
+      : new Map();
 
     const results = allStops
       .filter((stop) => typeof stop.lat === 'number' && typeof stop.lon === 'number')
@@ -215,6 +225,7 @@ crtm.get('/stops/nearby', async (c) => {
         distanceM: Math.round(
           haversineDistanceM(query.lat, query.lon, stop.lat as number, stop.lon as number),
         ),
+        networks: crtmStopNetworks(stop, networksByLabel),
       }))
       .filter((stop) => stop.distanceM <= query.radius)
       .sort((a, b) => a.distanceM - b.distanceM);
