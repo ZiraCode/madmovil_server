@@ -83,6 +83,29 @@ sirve con atribución conforme a sus términos:
 | **EMT Madrid** ([openapi.emtmadrid.es](https://openapi.emtmadrid.es)) | Bus urbano: paradas, líneas, horarios, llegadas en tiempo real, incidencias | Requiere credenciales propias del portal de desarrolladores de la EMT; su spec OpenAPI **no** se redistribuye aquí |
 | **CRTM** | GTFS de interurbanos, urbanos, Metro Ligero y Metro (items públicos de ArcGIS Online, licencia LDA del CRTM); tiempo real de bus/ML/metro e incidencias de Cercanías (widget oficial del CRTM) | Atribución incluida en `/crtm/status` y en las respuestas que usan el widget |
 | **Renfe Cercanías** | GTFS-RT oficial (CC BY 4.0) y GTFS estático vía el [NAP](https://nap.transportes.gob.es) (dataset 929) | Atribución CC BY 4.0 en las respuestas de tiempo real |
+| **OpenStreetMap + [Protomaps](https://protomaps.com)** | Teselas del mapa base para las apps (autohospedadas en R2, `tiles.madmovil.es`) | `© OpenStreetMap contributors` (ODbL) · fuentes con licencia SIL OFL · sprites derivados de tangrams (MIT) |
+
+## Teselas del mapa
+
+La app Android (y opcionalmente la web) pinta los mapas con un **extracto PMTiles autohospedado**
+del build diario de Protomaps, recortado a la región de Madrid y servido directamente desde un
+bucket de R2 — sin servidor de teselas de terceros y sin fugar a hosts externos qué zona mira
+cada usuario.
+
+`node scripts/build-tiles.mjs` (ejecutar en este repo) genera, en `tiles-dist/`:
+
+- `madrid-<YYYYMMDD>.pmtiles` — extracto de Protomaps (bbox de la Comunidad de Madrid, zoom
+  máx 15; ~121 MB medidos en 2026-12), descargado solo por rangos de bytes
+- `styles/light.json` + `styles/dark.json` — estilos MapLibre (etiquetas en español) apuntando
+  a `https://tiles.madmovil.es` con el esquema `pmtiles://`
+- `fonts/` (solo los fontstacks que usan los estilos) y `sprites/` — copiados de
+  `protomaps/basemaps-assets`, con sus licencias
+
+Flags: `--upload` (sube todo al bucket R2 `madmovil-tiles` vía REST, requiere
+`CLOUDFLARE_API_TOKEN` con R2 Storage:Edit), `--date=YYYYMMDD`, `--maxzoom`, `--bbox`,
+`--skip-extract` / `--skip-assets` para reusar lo que ya haya en `tiles-dist/`. La CLI `pmtiles`
+se descarga sola a `scripts/.tools/` si falta. Refrescar el mapa = reejecutar el script y subir:
+el nombre con fecha deja el archivo viejo como desechable y los estilos llevan la URL nueva.
 
 ## Requisitos
 
@@ -131,6 +154,7 @@ no es un secret del worker.
 | Almacenamiento | Workers KV (caché y vault de favoritos) · R2 (geometrías de recorridos) |
 | Calidad | Vitest (tests unitarios, de librería y de rutas) · Biome (lint y formato) |
 | Pipeline de datos | `scripts/crtm-ingest.mjs` — ingesta GTFS a KV + R2 (Node 22, cero dependencias), refresco diario con GitHub Actions |
+| Teselas del mapa | `scripts/build-tiles.mjs` — extracto PMTiles de Protomaps + estilos MapLibre del mapa base autohospedado (R2) |
 
 ## Desarrollo
 

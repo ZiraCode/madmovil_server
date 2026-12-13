@@ -226,6 +226,52 @@ describe('GET /crtm/stops/nearby', () => {
     expect(body.data.stops[1].zone).toBe('A');
   });
 
+  it('incluye networks por parada: bus resuelto por sus labels contra lines:all', async () => {
+    const res = await app.request(
+      `/crtm/stops/nearby?lat=${moncloa.lat}&lon=${moncloa.lon}`,
+      {},
+      envSchedule(),
+    );
+
+    const body = await jsonBody(res);
+    // el label '421' vive en interurban y urban: la parada de bus lista ambas
+    expect(body.data.stops[0].networks).toEqual(['interurban', 'urban']);
+    expect(body.data.stops[1].networks).toEqual(['interurban', 'urban']);
+  });
+
+  it('networks de paradas namespaceladas por prefijo de código (ml)', async () => {
+    const ml = { lat: 40.4382, lon: -3.7879 };
+
+    const res = await app.request(
+      `/crtm/stops/nearby?lat=${ml.lat}&lon=${ml.lon}`,
+      {},
+      envSchedule(),
+    );
+
+    const body = await jsonBody(res);
+    expect(body.data.count).toBe(1);
+    expect(body.data.stops[0].code).toBe('10_5');
+    expect(body.data.stops[0].networks).toEqual(['ml']);
+  });
+
+  it('sin lines:all degrada suave: bus con networks vacío, ml por prefijo intacto', async () => {
+    const kv = mockKV();
+    kv.set(CRTM_CONFIG.CACHE_KEYS.STOPS_ALL, JSON.stringify(crtmStopsFixture()));
+    kv.set(CRTM_CONFIG.CACHE_KEYS.META, JSON.stringify(crtmMetaFixture()));
+    const env = mockEnv(kv);
+
+    const res = await app.request(
+      `/crtm/stops/nearby?lat=${moncloa.lat}&lon=${moncloa.lon}`,
+      {},
+      env,
+    );
+
+    expect(res.status).toBe(200);
+    const body = await jsonBody(res);
+    expect(body.data.count).toBe(2);
+    expect(body.data.stops[0].networks).toEqual([]);
+  });
+
   it('respeta el radio', async () => {
     const res = await app.request(
       `/crtm/stops/nearby?lat=${moncloa.lat}&lon=${moncloa.lon}&radius=100`,

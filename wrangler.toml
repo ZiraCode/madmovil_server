@@ -43,6 +43,19 @@ namespace_id = "1002"
   limit = 5
   period = 60
 
+# Tope por IP para peticiones de la app Android (ANDROID_PETICIONES.md #3): el rate limit de
+# la app va por DISPOSITIVO (clave <grupo>:dev:<uuid> en RATE_LIMITER) porque las operadoras
+# móviles usan CGNAT (cientos de usuarios por IP pública); este binding frena a quien rote
+# UUIDs desde una misma IP — 600/min da margen a una IP de CGNAT real. Opcional en Env:
+# fail-open si el binding no está (el middleware solo lo usa cuando existe)
+[[ratelimits]]
+name = "RATE_LIMITER_APP_IP"
+namespace_id = "1003"
+
+  [ratelimits.simple]
+  limit = 600
+  period = 60
+
 # Futuro entorno de producción (cuando exista el dominio madmovil.com):
 # [env.production]
 # routes = ["api.madmovil.com/*"]
