@@ -1111,7 +1111,9 @@ export function crtmMetroTIMapFixture(): CRTMMetroTIMap {
  * (CRTM_TEST_NOW), emission ≈ now (opts.frozen: emission -11 min → fuente congelada).
  * Filas: L1 andén 1 (Valdecarros) proximo 2 + siguiente 12; L1 andén 2 (Pinar) proximo 5;
  * una a +90 min (fuera de window 60) y una con emission -120 s y proximo 1 (ya efectiva,
- * estimated -60 s respecto a now: la ruta la filtra).
+ * estimated -60 s respecto a now: la ruta la filtra). L2 andén 3 (Las Rosas) proximo 7 y
+ * L2 andén 4 (Cuatro Caminos) proximo 8: el board trae líneas que el stop de stops:all NO
+ * lista (Sol 4_12 = L1; L2/L3 son 4_35/4_48) — el caso intercambiador de producción.
  */
 export function metroTeleindicadoresBodyFixture(
   nowMs: number = CRTM_TEST_NOW,
@@ -1141,6 +1143,22 @@ export function metroTeleindicadoresBodyFixture(
         proximo: 1,
         siguiente: null,
         fechaHoraEmisionPrevision: emission(-120),
+      }),
+      row({
+        linea: 2,
+        nombreli: 'LAS ROSAS-CUATRO CAMINOS  ',
+        anden: 3,
+        sentido: 'Las Rosas',
+        proximo: 7,
+        siguiente: null,
+      }),
+      row({
+        linea: 2,
+        nombreli: 'LAS ROSAS-CUATRO CAMINOS  ',
+        anden: 4,
+        sentido: 'Cuatro Caminos',
+        proximo: 8,
+        siguiente: null,
       }),
     ],
   };

@@ -6,6 +6,7 @@ import {
   getCRTMWidgetDestinations,
   getMetroTIMap,
   getCRTMLinesAll,
+  getMetroLineDocsByLabels,
 } from './crtm-cache';
 import { computeStopDepartures, resolveWidgetDest, formatHM } from './crtm-schedule';
 import { getMadridRealtime, isRealtimeFresh } from './crtm-rt';
@@ -365,7 +366,9 @@ export async function metroArrivalsResponse(
  * Board de teleindicadores: una llamada por estación física ya trae TODAS las líneas del
  * intercambiador (Sol devuelve L1+L2+L3) con andén y próximo/siguiente tren. routeId se
  * resuelve por label contra lines:all (red metro) y dir comparando el sentido con los
- * headsigns de las direcciones del doc; sin resolución → null (el chip se pinta igual).
+ * headsigns de las direcciones del doc — los docs se cargan por los labels DEL BOARD (el
+ * stop de stops:all solo lleva su propia línea: Sol 4_12 = L1, las de L2/L3 son 4_35/4_48);
+ * sin resolución → null (el chip se pinta igual).
  */
 async function teleindicadoresResponse(
   c: Context<{ Bindings: Env }>,
@@ -375,9 +378,10 @@ async function teleindicadoresResponse(
   now: number,
   snapshot: TeleindicadoresSnapshot,
 ): Promise<Response> {
+  const boardLabels = [...new Set(snapshot.arrivals.map((a) => a.line))];
   const [linesAllSettled, docsSettled] = await Promise.allSettled([
     getCRTMLinesAll(c.env),
-    getCRTMStopLineDocs(c.env, stop),
+    getMetroLineDocsByLabels(c.env, boardLabels),
   ]);
   const routeIdByLabel = new Map<string, string>();
   if (linesAllSettled.status === 'fulfilled') {

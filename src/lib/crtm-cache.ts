@@ -274,6 +274,30 @@ export async function getCRTMStopLineDocs(env: Env, stop: CRTMStop): Promise<CRT
   return getLineDocsByRouteIds(env, routeIds);
 }
 
+/**
+ * Docs de línea de METRO por los labels del board de teleindicadores: la estación FÍSICA
+ * devuelve todas sus líneas (Sol = L1+L2+L3) pero el stop de stops:all solo lleva la propia
+ * (Sol 4_12 = L1; 4_35/4_48 son las entradas de L2/L3) → se resuelven los routeIds contra
+ * lines:all red metro y se cargan SOLO esos docs (nada de bus: los labels están duplicados
+ * entre redes y las urbanas irían también). Fallo de lines:all o de los docs → [] sin lanzar:
+ * el board sigue sirviéndose con dir/routeId a null (nunca 503 por una resolución auxiliar).
+ */
+export async function getMetroLineDocsByLabels(
+  env: Env,
+  labels: Iterable<string>,
+): Promise<CRTMLineDoc[]> {
+  try {
+    const all = await getCRTMLinesAll(env);
+    const wanted = new Set(labels);
+    const routeIds = all.lines
+      .filter((l) => l.network === 'metro' && wanted.has(l.label))
+      .map((l) => l.routeId);
+    return await getLineDocsByRouteIds(env, routeIds);
+  } catch {
+    return [];
+  }
+}
+
 // entrada del memo de destinos del widget: Map perezoso por routeId (no promesa — se
 // rellena por clave a demanda), TTL de artefactos
 interface WidgetDestMemoEntry {

@@ -2533,12 +2533,22 @@ function envMetroTI() {
   );
   const lines = [
     // metro PRIMERO y urbanas después: el orden crudo REAL de lines:all en producción
-    // (verificado en vivo 2026-12-14) — sin el filtro por red, el doc de bus con el mismo
-    // label se procesaba en último lugar y sobreescribía la entrada de direcciones de metro
+    // (verificado en vivo 2026-12-14). El board trae L1+L2 pero el stop de stops:all solo
+    // lista '1' (cada línea de metro tiene su propia entrada de estación: Sol 4_12 = L1,
+    // 4_35/4_48 son las de L2/L3) → los docs deben cargar por los labels DEL BOARD
     {
       label: '1',
       routeId: '4__1___',
       name: 'Metro L1 Pinar de Chamartín - Valdecarros',
+      network: 'metro' as const,
+      municipality: 'Madrid',
+      url: null,
+      noSchedule: true as const,
+    },
+    {
+      label: '2',
+      routeId: '4__2___',
+      name: 'Metro L2 Las Rosas - Cuatro Caminos',
       network: 'metro' as const,
       municipality: 'Madrid',
       url: null,
@@ -2564,8 +2574,9 @@ function envMetroTI() {
     }),
   );
   // doc de BUS con el MISMO label '1' (labels duplicados entre redes, como en producción):
-  // el mapa de direcciones del teleindicadores debe indexar solo los docs de metro — si no,
-  // el doc de bus sobreescribía la entrada y dir quedaba null (hallazgo en vivo 2026-12-14)
+  // la resolución de docs por labels del board solo toca la red metro — si alguien la
+  // "simplifica" volviendo a los docs de las líneas del stop (getCRTMStopLineDocs), el doc
+  // de bus entra y dir se rompe (hallazgo en vivo 2026-12-14, dos causas encadenadas)
   kv.set(
     `${CRTM_CONFIG.CACHE_KEYS.LINE_PREFIX}9__1__013_`,
     JSON.stringify({
@@ -2578,6 +2589,23 @@ function envMetroTI() {
       directions: [{ id: 0, headsign: 'Urbano Alcorcón', stops: ['09568'] }],
       services: [],
       trips: [],
+    }),
+  );
+  // L2 del board: el stop 4_263 NO la lista (solo lines ['1']) — el caso intercambiador real
+  kv.set(
+    `${CRTM_CONFIG.CACHE_KEYS.LINE_PREFIX}4__2___`,
+    JSON.stringify({
+      routeId: '4__2___',
+      label: '2',
+      name: 'Metro L2 Las Rosas - Cuatro Caminos',
+      network: 'metro',
+      municipality: 'Madrid',
+      url: null,
+      directions: [
+        { id: 0, headsign: 'Las Rosas', stops: ['4_263'] },
+        { id: 1, headsign: 'Cuatro Caminos', stops: ['4_263'] },
+      ],
+      noSchedule: { calendarEnd: '20260527', feedVersions: ['v20250527'] },
     }),
   );
   kv.set(CRTM_CONFIG.CACHE_KEYS.METRO_TI_MAP, JSON.stringify(crtmMetroTIMapFixture()));
@@ -2609,7 +2637,7 @@ describe('GET /crtm/stops/arrivals/:stopCode (metro: teleindicadores oficiales d
     const body = await jsonBody(res);
     expect(body.status).toBe('success');
     expect(body.data.stop.name).toBe('Pinar de Chamartín');
-    expect(body.message).toContain('3 llegada(s)');
+    expect(body.message).toContain('5 llegada(s)');
     expect(body.data.realtime).toMatchObject({
       available: true,
       source: 'metro-teleindicadores',
@@ -2619,7 +2647,7 @@ describe('GET /crtm/stops/arrivals/:stopCode (metro: teleindicadores oficiales d
 
     const deps = body.data.departures as Record<string, unknown>[];
     // +90 min (fuera de window 60) y la de emission -120 s +1 min (ya efectiva) quedan fuera
-    expect(deps).toHaveLength(3);
+    expect(deps).toHaveLength(5);
     expect(deps[0]).toMatchObject({
       line: '1',
       routeId: '4__1___',
@@ -2642,7 +2670,24 @@ describe('GET /crtm/stops/arrivals/:stopCode (metro: teleindicadores oficiales d
       platform: '2',
       time: '10:20',
     });
-    expect(deps[2]).toMatchObject({ dir: 0, arrivesInMin: 12, platform: '1', time: '10:27' });
+    // L2 del intercambiador: el stop 4_263 solo lista '1', pero el board trae L2 → los docs
+    // se cargan por los labels del board y dir/routeId resuelven igual (caso Sol en producción)
+    expect(deps[2]).toMatchObject({
+      line: '2',
+      routeId: '4__2___',
+      dest: 'Las Rosas',
+      dir: 0,
+      arrivesInMin: 7,
+      platform: '3',
+    });
+    expect(deps[3]).toMatchObject({ line: '2', dest: 'Cuatro Caminos', dir: 1, arrivesInMin: 8 });
+    expect(deps[4]).toMatchObject({
+      line: '1',
+      dir: 0,
+      arrivesInMin: 12,
+      platform: '1',
+      time: '10:27',
+    });
 
     // fuente viva: ni una llamada al widget del CRTM
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('crtm.es'))).toBe(false);
@@ -2652,8 +2697,11 @@ describe('GET /crtm/stops/arrivals/:stopCode (metro: teleindicadores oficiales d
     vi.stubGlobal('fetch', tiFetchMock());
     const { env } = envMetroTI();
 
-    const all = await app.request('/crtm/stops/arrivals/4_263?line=1', {}, env);
-    expect((await jsonBody(all)).data.count).toBe(3);
+    const l1 = await app.request('/crtm/stops/arrivals/4_263?line=1', {}, env);
+    expect((await jsonBody(l1)).data.count).toBe(3);
+
+    const l2 = await app.request('/crtm/stops/arrivals/4_263?line=2', {}, env);
+    expect((await jsonBody(l2)).data.count).toBe(2);
 
     const none = await app.request('/crtm/stops/arrivals/4_263?line=99', {}, env);
     const noneBody = await jsonBody(none);
@@ -2663,7 +2711,7 @@ describe('GET /crtm/stops/arrivals/:stopCode (metro: teleindicadores oficiales d
 
     const short = await app.request('/crtm/stops/arrivals/4_263?window=10', {}, env);
     const shortBody = await jsonBody(short);
-    expect(shortBody.data.count).toBe(2); // +2 y +5; la de +12 se sale de la ventana
+    expect(shortBody.data.count).toBe(4); // +2, +5, +7 y +8; la de +12 se sale de la ventana
   });
 
   it('API de teleindicadores caída → degradación al widget del CRTM (flujo previo intacto)', async () => {

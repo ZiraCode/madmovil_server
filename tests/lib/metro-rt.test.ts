@@ -38,11 +38,11 @@ describe('metro-rt: parse de teleindicadores', () => {
     expect(snapshot).not.toBeNull();
     expect(snapshot!.stationId).toBe(168);
     expect(snapshot!.stationName).toBe('Pinar de Chamartín');
-    // 4 filas → 5 llegadas (proximo+siguiente de la primera): la ruta filtra después la
+    // 6 filas → 7 llegadas (proximo+siguiente de la primera): la ruta filtra después la
     // ya efectiva (emission -120 s + proximo 1 = estimado -60 s) y la de +90 min
-    expect(snapshot!.arrivals).toHaveLength(5);
+    expect(snapshot!.arrivals).toHaveLength(7);
     // orden por instante estimado: la ya efectiva va primera
-    expect(snapshot!.arrivals.map((a) => a.minutes)).toEqual([1, 2, 5, 12, 90]);
+    expect(snapshot!.arrivals.map((a) => a.minutes)).toEqual([1, 2, 5, 7, 8, 12, 90]);
     expect(snapshot!.arrivals[0]).toMatchObject({
       platform: 2,
       minutes: 1,
@@ -55,8 +55,12 @@ describe('metro-rt: parse de teleindicadores', () => {
       dest: 'Valdecarros',
       isNext: true,
     });
+    // L2 del intercambiador: la estación física devuelve TODAS sus líneas, el stop de
+    // stops:all solo lista la propia (caso Sol en producción: 4_12 = L1, el board L1+L2+L3)
+    expect(snapshot!.arrivals[3]).toMatchObject({ line: '2', platform: 3, dest: 'Las Rosas' });
+    expect(snapshot!.arrivals[4]).toMatchObject({ line: '2', platform: 4, dest: 'Cuatro Caminos' });
     expect(snapshot!.arrivals[2]).toMatchObject({ platform: 2, dest: 'Pinar de Chamartín' });
-    expect(snapshot!.arrivals[3]).toMatchObject({ isNext: false, minutes: 12 });
+    expect(snapshot!.arrivals[5]).toMatchObject({ isNext: false, minutes: 12 });
     expect(snapshot!.emissionMaxMs).toBe(CRTM_TEST_NOW);
     expect(isTeleindicadoresFresh(snapshot!)).toBe(true);
   });
@@ -118,7 +122,7 @@ describe('metro-rt: parse de teleindicadores', () => {
     vi.setSystemTime(new Date(CRTM_TEST_NOW + CRTM_CONFIG.METRO_RT.CACHE_TTL_MS + 1000));
     const stale = await getTeleindicadores(168);
     expect(stale).not.toBeNull();
-    expect(stale!.arrivals).toHaveLength(5);
+    expect(stale!.arrivals).toHaveLength(7);
   });
 
   it('fuente congelada (emission >10 min) → isTeleindicadoresFresh false', async () => {
@@ -145,7 +149,7 @@ describe('metro-rt: parse de teleindicadores', () => {
     const snapshot = await getTeleindicadores(168);
 
     expect(snapshot).not.toBeNull();
-    expect(snapshot!.arrivals).toHaveLength(5);
+    expect(snapshot!.arrivals).toHaveLength(7);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
