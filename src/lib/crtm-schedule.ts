@@ -1,4 +1,4 @@
-import type { CRTMLineDoc, CRTMService, CRTMTrip } from '../types/crtm-data';
+import type { CRTMLineDoc, CRTMService, CRTMTrip, CRTMIndicativeFreq } from '../types/crtm-data';
 import { madridWallClock, madridInstantFromWall } from './date-utils';
 import { nameTokens } from './text-utils';
 
@@ -575,4 +575,51 @@ export function buildLineTimetable(doc: CRTMLineDoc): CRTMDirectionTimetable[] {
         services,
       };
     });
+}
+
+export interface IndicativeFreqBandDTO {
+  from: string; // HH:MM (GTFS: puede ser ≥24:00)
+  to: string;
+  headwayMin: number; // minutos entre salidas (redondeado, ≥1)
+}
+
+export interface IndicativeFreqDirectionDTO {
+  id: number;
+  headsign: string | null;
+  patterns: { days: number[]; bands: IndicativeFreqBandDTO[] }[];
+}
+
+export interface IndicativeFreqDTO {
+  feedVersions: string[]; // feed del que salen las bandas ("datos aproximados de …")
+  directions: IndicativeFreqDirectionDTO[];
+}
+
+/**
+ * Frecuencias indicativas de una red en catálogo (metro con feed caducado) formateadas
+ * para la respuesta: bandas por dirección y patrón de días en HH:MM + minutos de intervalo.
+ * NO son horarios (nunca se materializan salidas): la UI las presenta como aproximación.
+ * headsignByDir resuelve el destino mostrado con la MISMA cadena que las direcciones del
+ * timetable (mode(dest) > cabecera > headsign GTFS).
+ */
+export function formatIndicativeFreq(
+  freq: CRTMIndicativeFreq,
+  headsignByDir: (id: number) => string | null,
+): IndicativeFreqDTO {
+  return {
+    feedVersions: freq.feedVersions,
+    directions: [...freq.directions]
+      .sort((a, b) => a.id - b.id)
+      .map((direction) => ({
+        id: direction.id,
+        headsign: headsignByDir(direction.id),
+        patterns: direction.patterns.map((pattern) => ({
+          days: pattern.days,
+          bands: pattern.bands.map((band) => ({
+            from: formatHM(band.from),
+            to: formatHM(band.to),
+            headwayMin: Math.max(1, Math.round(band.headway / 60)),
+          })),
+        })),
+      })),
+  };
 }

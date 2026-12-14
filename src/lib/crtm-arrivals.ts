@@ -1,12 +1,20 @@
 import type { Context } from 'hono';
 import type { Env } from '../types';
 import type { CRTMStop, CRTMArrivalItem } from '../types/crtm-data';
-import { getCRTMStopLineDocs, getCRTMWidgetDestinations } from './crtm-cache';
+import {
+  getCRTMStopLineDocs,
+  getCRTMWidgetDestinations,
+  getMetroTIMap,
+  getCRTMLinesAll,
+} from './crtm-cache';
 import { computeStopDepartures, resolveWidgetDest, formatHM } from './crtm-schedule';
 import { getMadridRealtime, isRealtimeFresh } from './crtm-rt';
 import { getWidgetStopTimes, isWidgetStopTimesFresh, resolveWidgetStopCodes } from './crtm-widget';
 import type { WidgetStopTimes } from './crtm-widget';
+import { getTeleindicadores, isTeleindicadoresFresh } from './metro-rt';
+import type { TeleindicadoresSnapshot } from './metro-rt';
 import { madridWallClock } from './date-utils';
+import { normalizeText } from './text-utils';
 import { CRTM_CONFIG } from './config';
 import {
   stopNameIndex,
@@ -17,6 +25,8 @@ import {
 
 const CERCANIAS_RT_ATTRIBUTION = 'Tiempo real: Renfe GTFS-RT (CC BY 4.0, data.renfe.com)';
 const WIDGET_RT_ATTRIBUTION = 'Tiempo real: widget oficial del CRTM (www.crtm.es)';
+const METRO_RT_ATTRIBUTION =
+  'Tiempo real: teleindicadores oficiales de Metro de Madrid (serviciosapp.metromadrid.es)';
 
 /**
  * Llegadas de Cercanías (r_*): tablón teórico GTFS + overlay del GTFS-RT oficial de Renfe
@@ -316,6 +326,128 @@ export async function widgetArrivalsResponse(
         },
         attribution: WIDGET_RT_ATTRIBUTION,
         ...(noScheduleData ? { noScheduleData } : {}),
+      },
+      timestamp: new Date().toISOString(),
+    },
+    200,
+    { 'Cache-Control': 'no-store' },
+  );
+}
+
+/**
+ * Llegadas de metro (4_*): teleindicadores oficiales de Metro de Madrid (la fuente de la
+ * app oficial, sin key) vía el mapeo 4_<n>→idnumérica del pipeline (crtm:metro:ti-map).
+ * Sin mapa, API caída/congelada o board vacío → el flujo previo del widget del CRTM
+ * (y su degradación a teórico), sin cambios: el vacío aquí es indistinguible de "sin
+ * datos para esta estación" (mismo criterio que el hallazgo 09103 del widget vivo-vacío).
+ */
+export async function metroArrivalsResponse(
+  c: Context<{ Bindings: Env }>,
+  stop: CRTMStop,
+  windowMin: number,
+  lineQuery: string | null,
+  now: number,
+  allStops: CRTMStop[],
+): Promise<Response> {
+  const map = await getMetroTIMap(c.env);
+  const stationId = map?.byCode[stop.code];
+  if (stationId === undefined) {
+    return widgetArrivalsResponse(c, stop, windowMin, lineQuery, now, allStops);
+  }
+  const snapshot = await getTeleindicadores(stationId);
+  if (snapshot === null || !isTeleindicadoresFresh(snapshot) || snapshot.arrivals.length === 0) {
+    return widgetArrivalsResponse(c, stop, windowMin, lineQuery, now, allStops);
+  }
+  return teleindicadoresResponse(c, stop, windowMin, lineQuery, now, snapshot);
+}
+
+/**
+ * Board de teleindicadores: una llamada por estación física ya trae TODAS las líneas del
+ * intercambiador (Sol devuelve L1+L2+L3) con andén y próximo/siguiente tren. routeId se
+ * resuelve por label contra lines:all (red metro) y dir comparando el sentido con los
+ * headsigns de las direcciones del doc; sin resolución → null (el chip se pinta igual).
+ */
+async function teleindicadoresResponse(
+  c: Context<{ Bindings: Env }>,
+  stop: CRTMStop,
+  windowMin: number,
+  lineQuery: string | null,
+  now: number,
+  snapshot: TeleindicadoresSnapshot,
+): Promise<Response> {
+  const [linesAllSettled, docsSettled] = await Promise.allSettled([
+    getCRTMLinesAll(c.env),
+    getCRTMStopLineDocs(c.env, stop),
+  ]);
+  const routeIdByLabel = new Map<string, string>();
+  if (linesAllSettled.status === 'fulfilled') {
+    for (const line of linesAllSettled.value.lines) {
+      if (line.network === 'metro') routeIdByLabel.set(line.label, line.routeId);
+    }
+  }
+  const directionsByLabel = new Map<string, Map<string, number>>();
+  if (docsSettled.status === 'fulfilled') {
+    for (const doc of docsSettled.value) {
+      const byHeadsign = new Map<string, number>();
+      for (const d of doc.directions) byHeadsign.set(normalizeText(d.headsign), d.id);
+      directionsByLabel.set(doc.label, byHeadsign);
+    }
+  }
+
+  const items: CRTMArrivalItem[] = [];
+  for (const arrival of snapshot.arrivals) {
+    if (lineQuery && arrival.line !== lineQuery) continue;
+    const estimatedMs = arrival.emissionMs + arrival.minutes * 60_000;
+    if (estimatedMs < now - 30_000) continue; // llegada ya efectiva (tolerancia, como el widget)
+    // ventana contra el reloj del backend (emission), que es la referencia de los minutos
+    if (estimatedMs > arrival.emissionMs + windowMin * 60_000) continue;
+    items.push({
+      line: arrival.line,
+      routeId: routeIdByLabel.get(arrival.line) ?? null,
+      network: 'metro',
+      ...(arrival.lineName ? { lineName: arrival.lineName } : {}),
+      dest: arrival.dest,
+      dir: arrival.dest
+        ? (directionsByLabel.get(arrival.line)?.get(normalizeText(arrival.dest)) ?? null)
+        : null,
+      scheduledISO: null,
+      estimatedISO: new Date(estimatedMs).toISOString(),
+      arrivesInMin: arrival.minutes,
+      dayOffset: 0,
+      time: formatHM(madridWallClock(estimatedMs).secsOfDay),
+      realtime: true,
+      ...(arrival.platform !== null ? { platform: String(arrival.platform) } : {}),
+    });
+  }
+  items.sort((a, b) => Date.parse(a.estimatedISO) - Date.parse(b.estimatedISO));
+
+  return c.json(
+    {
+      status: 'success',
+      message:
+        items.length > 0
+          ? `${items.length} llegada(s) en los próximos ${windowMin} min`
+          : `No hay llegadas en los próximos ${windowMin} min`,
+      data: {
+        stopCode: stop.code,
+        stop: {
+          code: stop.code,
+          name: stop.name,
+          municipality: stop.municipality,
+          zone: stop.zone,
+        },
+        date: madridWallClock(now).dateISO,
+        windowMin,
+        count: items.length,
+        departures: items,
+        realtime: {
+          available: true,
+          source: 'metro-teleindicadores',
+          ...(snapshot.emissionMaxMs !== null
+            ? { feedTimestamp: new Date(snapshot.emissionMaxMs).toISOString() }
+            : {}),
+        },
+        attribution: METRO_RT_ATTRIBUTION,
       },
       timestamp: new Date().toISOString(),
     },

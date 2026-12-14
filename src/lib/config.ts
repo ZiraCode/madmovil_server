@@ -41,6 +41,7 @@ export const CRTM_CONFIG = {
     LINES_ALL: 'crtm:lines:all',
     LINE_PREFIX: 'crtm:line:',
     META: 'crtm:meta',
+    METRO_TI_MAP: 'crtm:metro:ti-map',
   },
   SHAPES_OBJECT_PREFIX: 'line/', // claves R2 del bucket CRTM_SHAPES: line/<routeId>.json
   SEARCH_DEFAULT_LIMIT: 30,
@@ -120,6 +121,22 @@ export const CRTM_CONFIG = {
     CACHE_KEY: 'crtm:incidents:cercanias',
     TTL: 30 * 60, // segundos KV, mismo criterio que las incidencias EMT (feed vivo, ~48 escrituras/día)
     FETCH_TIMEOUT_MS: 8_000,
+  },
+  // Tiempo real de Metro de Madrid: API de teleindicadores (los paneles de andén) que
+  // consulta la app oficial, serviciosapp.metromadrid.es, SIN autenticación. Una llamada
+  // por estación FÍSICA (idnumérica, p. ej. 112 = Sol) devuelve todas las líneas del
+  // intercambiador con andén y próximo/siguiente tren en minutos contra el reloj del
+  // backend (fechaHoraEmisionPrevision). El mapeo 4_<n>→idnumérica lo escribe el pipeline
+  // desde la capa M4_Estaciones del CRTM (crtm:metro:ti-map); sin mapa, con la API caída
+  // o con board vacío → el flujo degrada al widget CRTM como antes (2026-12-14)
+  METRO_RT: {
+    BASE_URL: 'https://serviciosapp.metromadrid.es/servicios/rest/teleindicadores/',
+    USER_AGENT: 'madmovil-api/1.0 (https://madmovil.es)',
+    CACHE_TTL_MS: 25 * 1000, // 1 fetch por estación e isolate cada 25 s (mismo criterio que el widget)
+    CACHE_MAX_ENTRIES: 64,
+    FETCH_TIMEOUT_MS: 8_000,
+    STALE_MAX_AGE_MS: 3 * 60_000, // fallo tras caducar el TTL → última instantánea hasta 3 min
+    EMISSION_MAX_AGE_MS: 10 * 60_000, // fechaHoraEmisionPrevision congelada >10 min = fuente congelada (límite holgado)
   },
 } as const;
 

@@ -92,6 +92,19 @@ const KV_KEYS = {
   LINES_ALL: 'crtm:lines:all',
   LINE_PREFIX: 'crtm:line:',
   META: 'crtm:meta',
+  METRO_TI_MAP: 'crtm:metro:ti-map',
+};
+
+// Mapa de teleindicadores de Metro (arrivals 4_*): capa M4_Estaciones del ArcGIS del CRTM
+// → 4_<n>→idnumérica de serviciosapp.metromadrid.es. IDESTACION = nuestro código público,
+// CODIGOCTMESTACIONREDMETRO agrupa la estación física y el CODIGOEMPRESA de la fila
+// primaria (CODIGOESTACION == CODIGOCTM) es el id del API (verificado 2026-12-14: Sol
+// 0112→112 responde L1+L2+L3; los de filas no primarias —0208/0306— responden vacío)
+const METRO_TI = {
+  SERVICE: 'M4_Red/FeatureServer/0',
+  PAGE: 5000,
+  MAX_PAGES: 20,
+  MIN_ENTRIES: 200,
 };
 
 const LIMITS = {
@@ -293,6 +306,25 @@ export function parseFrequencies(buf) {
     bands.push({ from, to, headway });
   }
   return { byTrip, invalid };
+}
+
+/**
+ * Bandas de frequencies de varios trips plantilla del MISMO patrón (dirección + días):
+ * dedup exacto (operadores que publican la misma banda una vez por tipo de día bajo un
+ * calendario "todos los días") y orden por `from`. No fusiona bandas adyacentes: la banda
+ * ES la franja de headway homogéneo.
+ */
+export function mergeFreqBands(bands) {
+  const seen = new Set();
+  const out = [];
+  for (const b of bands) {
+    const key = `${b.from}|${b.to}|${b.headway}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ from: b.from, to: b.to, headway: b.headway });
+  }
+  out.sort((a, b) => a.from - b.from);
+  return out;
 }
 
 export function normalizeZone(raw) {
@@ -914,7 +946,14 @@ export function buildArtifacts(feeds, munisByStopCode, options = {}) {
   const stopTimeRows = { count: 0 };
   const tripsWithoutTimes = { count: 0 };
   // Frequencies (metro): bandas por trip plantilla; no se materializan (~21k salidas → KV pequeño)
-  const freqStats = { trips: 0, bands: 0, departures: 0, orphanRefs: 0, invalidRows: 0 };
+  const freqStats = {
+    trips: 0,
+    bands: 0,
+    departures: 0,
+    orphanRefs: 0,
+    invalidRows: 0,
+    indicativeDocs: 0,
+  };
   // dest por trip desde trip_short_name (solo redes de bus: en ml/metro es el nombre del
   // corredor completo sin label y el headsign GTFS ya es la terminal — no se cuenta)
   const destStats = { conShortName: 0, conDest: 0, sinLabel: 0 };
@@ -1118,6 +1157,10 @@ export function buildArtifacts(feeds, munisByStopCode, options = {}) {
     const svcIndex = new Map();
     const svcPatterns = new Map();
     const trips = [];
+    // catálogo con frequencies.txt (p. ej. metro stale): bandas agrupadas por dirección y
+    // patrón de calendario — el worker las sirve como "cada cuánto pasa aprox.", nunca
+    // como horario materializados (indicativeFreq del doc)
+    const indicative = new Map();
     for (const tripId of tripIds) {
       const trip = tripsById.get(tripId);
       if (!trip.stopIdxs) continue;
@@ -1143,6 +1186,21 @@ export function buildArtifacts(feeds, munisByStopCode, options = {}) {
         }
         svcIndex.set(trip.serviceId, idx);
       }
+      if (catalog && trip.freq) {
+        const svc = buildService(trip.serviceId);
+        const patternKey = JSON.stringify([svc.days, svc.from, svc.to]);
+        let byPattern = indicative.get(trip.dir);
+        if (!byPattern) {
+          byPattern = new Map();
+          indicative.set(trip.dir, byPattern);
+        }
+        let pattern = byPattern.get(patternKey);
+        if (!pattern) {
+          pattern = { days: svc.days, bands: [] };
+          byPattern.set(patternKey, pattern);
+        }
+        pattern.bands.push(...trip.freq);
+      }
       if (!catalog) trips.push(trip);
     }
     // Primera salida efectiva: dep en trips con horario exacto, min(from) en trips plantilla
@@ -1166,6 +1224,22 @@ export function buildArtifacts(feeds, munisByStopCode, options = {}) {
           stops: chosen.seq.map((si) => stopsArr[si].code),
         };
       });
+    let indicativeFreq = null;
+    if (catalog && indicative.size > 0) {
+      indicativeFreq = {
+        feedVersions: feedVersions[route.network] ?? [],
+        directions: [...indicative.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([dir, byPattern]) => ({
+            id: dir,
+            patterns: [...byPattern.values()].map((p) => ({
+              days: p.days,
+              bands: mergeFreqBands(p.bands),
+            })),
+          })),
+      };
+      freqStats.indicativeDocs++;
+    }
     lineDocs.set(routeId, {
       routeId,
       label: route.label,
@@ -1176,6 +1250,7 @@ export function buildArtifacts(feeds, munisByStopCode, options = {}) {
       ...(route.color ? { color: route.color } : {}),
       ...(route.textColor ? { textColor: route.textColor } : {}),
       directions,
+      ...(indicativeFreq ? { indicativeFreq } : {}),
       ...(catalog
         ? {
             noSchedule: {
@@ -1953,6 +2028,58 @@ async function fetchPosteMunicipalities() {
   return map;
 }
 
+/**
+ * Mapa 4_<n>→idnumérica de teleindicadores desde la capa M4_Estaciones: agrupa por
+ * CODIGOCTMESTACIONREDMETRO (estación física) y toma el CODIGOEMPRESA de la fila
+ * primaria (CODIGOESTACION == CODIGOCTM) — es el único id que el API acepta (verificado:
+ * Sol 0112 responde L1+L2+L3; los de filas no primarias —0208/0306— responden vacío).
+ * Grupos sin fila primaria quedan sin mapeo (el worker degrada al widget para esos códigos).
+ */
+export function buildMetroTIMap(features) {
+  const groups = new Map();
+  for (const f of features) {
+    const a = f.attributes ?? {};
+    const idest = String(a.IDESTACION ?? '').trim();
+    const ctm = String(a.CODIGOCTMESTACIONREDMETRO ?? '').trim();
+    const est = String(a.CODIGOESTACION ?? '').trim();
+    const empresa = String(a.CODIGOEMPRESA ?? '').trim();
+    if (!idest || !ctm || !empresa) continue;
+    let g = groups.get(ctm);
+    if (!g) {
+      g = { primary: null, rows: [] };
+      groups.set(ctm, g);
+    }
+    g.rows.push({ idest, empresa });
+    if (est === ctm && g.primary === null) g.primary = empresa;
+  }
+  const byCode = {};
+  let count = 0;
+  for (const g of groups.values()) {
+    if (g.primary === null) continue;
+    const id = Number(g.primary);
+    if (!Number.isFinite(id)) continue;
+    for (const r of g.rows) {
+      byCode[r.idest] = id;
+      count++;
+    }
+  }
+  return { count, byCode };
+}
+
+async function fetchMetroTIMapRows() {
+  const rows = [];
+  let offset = 0;
+  for (let page = 0; page < METRO_TI.MAX_PAGES; page++) {
+    const url = `${POSTE_QUERY(METRO_TI.SERVICE)}?where=1%3D1&outFields=IDESTACION%2CCODIGOESTACION%2CCODIGOCTMESTACIONREDMETRO%2CCODIGOEMPRESA&returnGeometry=false&resultOffset=${offset}&resultRecordCount=${METRO_TI.PAGE}&f=json`;
+    const json = await fetchJson(url, 60000);
+    const features = json.features ?? [];
+    rows.push(...features);
+    if (!json.exceededTransferLimit || features.length === 0) break;
+    offset += features.length;
+  }
+  return rows;
+}
+
 async function fetchMunicipalityNames() {
   const json = await fetchJson(MUNICIPIOS_URL, 60000);
   const map = new Map();
@@ -2246,6 +2373,28 @@ export async function main(argv = process.argv) {
     `postes: ${posteMuni.size} códigos; municipios: ${muniNames.size}; joins resueltos: ${munisByStopCode.size}`,
   );
 
+  // Mapa de teleindicadores de metro (capa M4_Estaciones → 4_<n>→idnumérica de la API
+  // oficial de Metro, la fuente de la app): auxiliar del arrivals 4_*. Su fallo NO tumba
+  // la run — el worker degrada al widget del CRTM y se conserva el mapa previo en KV
+  let metroTIMap = null;
+  try {
+    console.log('Capa M4_Estaciones (mapa de teleindicadores de Metro)...');
+    const tiRows = await fetchMetroTIMapRows();
+    const built = buildMetroTIMap(tiRows);
+    if (built.count < METRO_TI.MIN_ENTRIES) {
+      console.warn(
+        `AVISO: mapa de teleindicadores con ${built.count} entradas < mínimo ${METRO_TI.MIN_ENTRIES} → no se escribe`,
+      );
+    } else {
+      metroTIMap = { generatedAt: new Date().toISOString(), ...built };
+      console.log(`mapa teleindicadores: ${built.count} códigos mapeados`);
+    }
+  } catch (error) {
+    console.warn(
+      `AVISO: capa M4_Estaciones no disponible (${error?.message ?? error}); se conserva el mapa previo`,
+    );
+  }
+
   const feeds = [];
   const staleCalendarEnd = {};
   const todayYmd = madridTodayYmd();
@@ -2353,7 +2502,7 @@ export async function main(argv = process.argv) {
   );
   if (c.frequencies.trips > 0 || c.frequencies.bands > 0) {
     console.log(
-      `frequencies: ${c.frequencies.trips} trips plantilla, ${c.frequencies.bands} bandas → ${c.frequencies.departures.toLocaleString('es')} salidas expandidas en query time (orphans: ${c.frequencies.orphanRefs}, filas inválidas: ${c.frequencies.invalidRows})`,
+      `frequencies: ${c.frequencies.trips} trips plantilla, ${c.frequencies.bands} bandas → ${c.frequencies.departures.toLocaleString('es')} salidas expandidas en query time (orphans: ${c.frequencies.orphanRefs}, filas inválidas: ${c.frequencies.invalidRows})${c.frequencies.indicativeDocs > 0 ? `; ${c.frequencies.indicativeDocs} doc(s) de catálogo con bandas indicativas` : ''}`,
     );
   }
   console.log(`versiones feed: ${JSON.stringify(c.feedVersions)}`);
@@ -2454,6 +2603,9 @@ export async function main(argv = process.argv) {
   console.log(`Escribiendo KV (namespace ${cfg.namespaceId})...`);
   writes += await kvPut(cfg, token, KV_KEYS.STOPS_ALL, stopsValue);
   writes += await kvPut(cfg, token, KV_KEYS.LINES_ALL, linesValue);
+  if (metroTIMap) {
+    writes += await kvPut(cfg, token, KV_KEYS.METRO_TI_MAP, JSON.stringify(metroTIMap));
+  }
   const chunk = 8;
   for (let i = 0; i < lineValues.length; i += chunk) {
     const part = lineValues.slice(i, i + chunk);
@@ -2461,7 +2613,7 @@ export async function main(argv = process.argv) {
     writes += sizes.reduce((a, b) => a + b, 0);
   }
   console.log(
-    `Escritos ${2 + lineValues.length} valores (${mb(writes)}). Purgando claves obsoletas...`,
+    `Escritos ${2 + lineValues.length + (metroTIMap ? 1 : 0)} valores (${mb(writes)}). Purgando claves obsoletas...`,
   );
 
   const existing = await kvListLineKeys(cfg, token);

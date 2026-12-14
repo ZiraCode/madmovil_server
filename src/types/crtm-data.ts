@@ -75,6 +75,34 @@ export interface CRTMNoSchedule {
   reason?: 'no-trips'; // ruta declarada sin trips en el feed actual (retención sin datos previos)
 }
 
+// Frecuencias INDICATIVAS de una red en catálogo (p. ej. metro con el feed M4 caducado):
+// bandas de frequencies.txt agrupadas por dirección y patrón de calendario. NO son
+// horarios (nunca se materializan salidas): es el "cada cuánto pasa aproximadamente",
+// claramente marcado como dato aproximado de la última publicación del feed
+export interface CRTMIndicativeFreqPattern {
+  days: number[]; // [lunes..domingo] del patrón de servicio, 1 = circula
+  bands: CRTMFreqBand[];
+}
+
+export interface CRTMIndicativeFreq {
+  feedVersions: string[]; // feed del que salen las bandas (para el "datos de..." de la UI)
+  directions: {
+    id: number;
+    patterns: CRTMIndicativeFreqPattern[];
+  }[];
+}
+
+// Mapeo código de estación → id numérico del API de teleindicadores de Metro de Madrid
+// (serviciosapp.metromadrid.es, sin key — la fuente de la app oficial). Lo escribe el
+// pipeline desde la capa M4_Estaciones del ArcGIS del CRTM: IDESTACION = nuestro código
+// público (4_12), CODIGOCTMESTACIONREDMETRO agrupa la estación física y el CODIGOEMPRESA
+// de la fila primaria (CODIGOESTACION == CODIGOCTM) es el id que acepta el API (112 = Sol)
+export interface CRTMMetroTIMap {
+  generatedAt: string;
+  count: number; // nº de códigos mapeados
+  byCode: Record<string, number>;
+}
+
 // Horarios conservados de la última publicación con datos: el feed actual declara la ruta
 // pero no publica sus trips (retención del pipeline, applyRetention)
 export interface CRTMRetained {
@@ -96,6 +124,7 @@ export interface CRTMLineDoc {
   services?: CRTMService[]; // omitidos en modo catálogo (noSchedule)
   trips?: CRTMTrip[]; // omitidos en modo catálogo (noSchedule)
   noSchedule?: CRTMNoSchedule; // presente = modo catálogo (feed stale, sin horarios)
+  indicativeFreq?: CRTMIndicativeFreq; // catálogo con frequencies.txt (metro): bandas aproximadas por dirección
   retained?: CRTMRetained; // presente = horarios de la última publicación con datos (feed sin trips de la ruta)
 }
 
@@ -152,9 +181,10 @@ export interface CRTMLineRouteDoc {
 
 /**
  * Item de la respuesta de GET /crtm/stops/arrivals/:stopCode — el contrato que consume el
- * frontend. Unifica las tres ramas que la producen: tablón teórico/overlay GTFS-RT de
+ * frontend. Unifica las cuatro ramas que la producen: tablón teórico/overlay GTFS-RT de
  * cercanías (±trainId/platform/delaySec...), refuerzos RT inyectados (added, con
- * dest/dir/scheduledISO/time/dayOffset a null) y board del widget (±network/lineName/vehicle).
+ * dest/dir/scheduledISO/time/dayOffset a null), board del widget (±network/lineName/vehicle)
+ * y teleindicadores oficiales de Metro (±platform, siempre realtime).
  * estimatedISO es el único campo garantizado no nulo: es la clave del orden.
  */
 export interface CRTMArrivalItem {

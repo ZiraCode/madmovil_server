@@ -5,6 +5,7 @@ import type {
   CRTMLinesAll,
   CRTMMeta,
   CRTMLineRouteDoc,
+  CRTMMetroTIMap,
 } from '../types/crtm-data';
 import { widgetDestinations, type WidgetDestinations } from './crtm-schedule';
 import { CRTM_CONFIG } from './config';
@@ -100,6 +101,24 @@ export function getCRTMLinesAll(env: Env): Promise<CRTMLinesAll> {
 export async function getCRTMMeta(env: Env): Promise<CRTMMeta | null> {
   const raw = await env.EMT_CACHE.get(CRTM_CONFIG.CACHE_KEYS.META);
   return raw ? (JSON.parse(raw) as CRTMMeta) : null;
+}
+
+// Mapeo 4_<n>→idnumérica de teleindicadores (crtm:metro:ti-map, lo escribe el pipeline
+// desde la capa M4_Estaciones). Artefacto OPCIONAL: ausente (pipeline sin la versión que
+// lo escribe) o corrupto → null, y el arrivals de metro degrada al widget del CRTM —
+// nunca 503 por un artefacto secundario
+const metroTIMapMemo = createArtifactMemo<CRTMMetroTIMap | null>(
+  CRTM_CONFIG.CACHE_KEYS.METRO_TI_MAP,
+  CRTM_CONFIG.ARTIFACTS_MEMO_TTL_MS,
+);
+
+export function getMetroTIMap(env: Env): Promise<CRTMMetroTIMap | null> {
+  return getCachedArtifact<CRTMMetroTIMap | null>(
+    env,
+    metroTIMapMemo,
+    async () => null,
+    (raw) => (raw ? (JSON.parse(raw) as CRTMMetroTIMap) : null),
+  ).catch(() => null);
 }
 
 // S2 (auditoría de CPU 2026-11-24, sesión 6 de AUDIT.md): memo por isolate de los docs de
