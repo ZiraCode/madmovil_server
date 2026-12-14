@@ -37,6 +37,11 @@ import { haversineDistanceM } from '../lib/geo';
 import { cacheableHeaders } from '../lib/cache-headers';
 import { normalizeText } from '../lib/text-utils';
 import { crtmStopIndex } from '../lib/search-index';
+import {
+  getAccessibilityMap,
+  crtmStopAccessibilityGrade,
+  accessibilityAsOf,
+} from '../lib/accessibility';
 import { stopNameIndex, stopIndex, noScheduleSummary, noScheduleMessage } from '../lib/crtm-stops';
 import { madridWallClock, dateWithinWindow, formatYmd } from '../lib/date-utils';
 import { CRTM_CONFIG, CRTM_PATTERNS } from '../lib/config';
@@ -146,6 +151,9 @@ crtm.get('/stops/search', async (c) => {
     // Índice normalizado del artefacto (memoizado junto a él): sin él, hasta 3 normalizeText
     // por parada en cada request (~8k paradas)
     const stopIndex = crtmStopIndex(await getCRTMStops(c.env));
+    // Grado de accesibilidad (crtm:accessibility, opcional): por parada + una fecha a
+    // nivel data (ANDROID_PETICIONES.md §6)
+    const accMap = await getAccessibilityMap(c.env);
 
     let results: CRTMStop[] = [];
     if (stopIdQuery) {
@@ -191,7 +199,11 @@ crtm.get('/stops/search', async (c) => {
           },
           count: results.length,
           returned: returned.length,
-          stops: returned,
+          stops: returned.map((stop) => ({
+            ...stop,
+            accessibility: crtmStopAccessibilityGrade(accMap, stop.code),
+          })),
+          accessibilityAsOf: accessibilityAsOf(accMap),
         },
         timestamp: new Date().toISOString(),
       },
@@ -218,7 +230,10 @@ crtm.get('/stops/nearby', async (c) => {
 
     const allStops = await getCRTMStops(c.env);
     // lines:all es memoizado por isolate: aquí solo se paga la primera vez
-    const crtmLines = await getCRTMLinesAll(c.env).catch(() => null);
+    const [crtmLines, accMap] = await Promise.all([
+      getCRTMLinesAll(c.env).catch(() => null),
+      getAccessibilityMap(c.env),
+    ]);
     const networksByLabel: Map<string, CRTMNetwork[]> = crtmLines
       ? buildNetworksByLabel(crtmLines.lines)
       : new Map();
@@ -231,11 +246,12 @@ crtm.get('/stops/nearby', async (c) => {
           haversineDistanceM(query.lat, query.lon, stop.lat as number, stop.lon as number),
         ),
         networks: crtmStopNetworks(stop, networksByLabel),
+        accessibility: crtmStopAccessibilityGrade(accMap, stop.code),
       }))
       .filter((stop) => stop.distanceM <= query.radius)
       .sort((a, b) => a.distanceM - b.distanceM);
 
-    return nearbyResponse(c, query, results);
+    return nearbyResponse(c, query, results, { accessibilityAsOf: accessibilityAsOf(accMap) });
   } catch (error) {
     return crtmErrorResponse(c, error, 'Error al buscar paradas CRTM por cercanía');
   }

@@ -2923,3 +2923,110 @@ describe('GET /crtm/lines/incidents/:id (cercanías)', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
+
+describe('accesibilidad por parada (crtm:accessibility, ANDROID_PETICIONES 6)', () => {
+  beforeEach(() => {
+    vi.setSystemTime(new Date(CRTM_TEST_NOW));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const ACC_MAP = {
+    generatedAt: '2026-12-14T05:35:00.000Z',
+    asOf: '2026-05-29',
+    byCode: { '09568': 'total' as const, r_18000: 'none' as const, '4_263': 'total' as const },
+    emtByStopId: {},
+  };
+
+  it('search: grado por parada + accessibilityAsOf a nivel data; sin artefacto → null', async () => {
+    const env = envSchedule();
+    const sinArtefacto = await jsonBody(
+      await app.request('/crtm/stops/search?stopId=09568', {}, env),
+    );
+    expect(sinArtefacto.data.stops[0].accessibility).toBeNull();
+    expect(sinArtefacto.data.accessibilityAsOf).toBeNull();
+
+    const kv = mockKV();
+    const envAcc = seedCRTM(kv, crtmScheduleDocsFixture());
+    kv.set(CRTM_CONFIG.CACHE_KEYS.ACCESSIBILITY, JSON.stringify(ACC_MAP));
+    const conArtefacto = await jsonBody(
+      await app.request('/crtm/stops/search?stopId=09568', {}, envAcc),
+    );
+    expect(conArtefacto.data.stops[0].accessibility).toBe('total');
+    expect(conArtefacto.data.accessibilityAsOf).toBe('2026-05-29');
+  });
+
+  it('nearby: grado por parada + fecha a nivel data', async () => {
+    const kv = mockKV();
+    const env = seedCRTM(kv, crtmScheduleDocsFixture());
+    kv.set(CRTM_CONFIG.CACHE_KEYS.ACCESSIBILITY, JSON.stringify(ACC_MAP));
+
+    const body = await jsonBody(
+      await app.request('/crtm/stops/nearby?lat=40.4281&lon=-3.7405&radius=500', {}, env),
+    );
+    expect(body.data.stops.length).toBeGreaterThan(0);
+    for (const stop of body.data.stops) {
+      expect(stop.accessibility).toBe(stop.code === '09568' ? 'total' : null);
+    }
+    expect(body.data.accessibilityAsOf).toBe('2026-05-29');
+  });
+
+  it('arrivals cercanías: el bloque stop lleva el grado junto a municipality/zone', async () => {
+    vi.stubGlobal('fetch', rtFetchMock());
+    const kv = mockKV();
+    kv.set(CRTM_CONFIG.CACHE_KEYS.STOPS_ALL, JSON.stringify(crtmCercaniasStopsFixture()));
+    kv.set(CRTM_CONFIG.CACHE_KEYS.LINES_ALL, JSON.stringify(crtmCercaniasLinesAllFixture()));
+    for (const doc of crtmCercaniasDocsFixture()) {
+      kv.set(`${CRTM_CONFIG.CACHE_KEYS.LINE_PREFIX}${doc.routeId}`, JSON.stringify(doc));
+    }
+    kv.set(CRTM_CONFIG.CACHE_KEYS.ACCESSIBILITY, JSON.stringify(ACC_MAP));
+    __resetRealtimeCache();
+
+    const body = await jsonBody(await app.request('/crtm/stops/arrivals/r_18000', {}, mockEnv(kv)));
+
+    expect(body.data.stop).toMatchObject({
+      code: 'r_18000',
+      accessibility: 'none',
+      accessibilityAsOf: '2026-05-29',
+    });
+  });
+
+  it('arrivals widget (bus) y metro (teleindicadores) llevan el grado en el bloque stop', async () => {
+    const widget = envWidget();
+    widget.kv.set(CRTM_CONFIG.CACHE_KEYS.ACCESSIBILITY, JSON.stringify(ACC_MAP));
+    vi.stubGlobal('fetch', widgetFetchMock());
+
+    const bus = await jsonBody(await app.request('/crtm/stops/arrivals/09568', {}, widget.env));
+    expect(bus.data.stop).toMatchObject({
+      code: '09568',
+      accessibility: 'total',
+      accessibilityAsOf: '2026-05-29',
+    });
+
+    vi.unstubAllGlobals();
+    vi.stubGlobal('fetch', tiFetchMock(CRTM_TEST_NOW, 'ok', { widget: true }));
+    const metro = envMetroTI();
+    metro.kv.set(CRTM_CONFIG.CACHE_KEYS.ACCESSIBILITY, JSON.stringify(ACC_MAP));
+
+    const board = await jsonBody(await app.request('/crtm/stops/arrivals/4_263', {}, metro.env));
+    expect(board.data.stop).toMatchObject({
+      code: '4_263',
+      accessibility: 'total',
+      accessibilityAsOf: '2026-05-29',
+    });
+  });
+
+  it('artefacto corrupto → null sin 503 (patrón ti-map opcional)', async () => {
+    const kv = mockKV();
+    const env = seedCRTM(kv, crtmScheduleDocsFixture());
+    kv.set(CRTM_CONFIG.CACHE_KEYS.ACCESSIBILITY, '{esto no es json');
+
+    const res = await app.request('/crtm/stops/search?stopId=09568', {}, env);
+    expect(res.status).toBe(200);
+    const body = await jsonBody(res);
+    expect(body.data.stops[0].accessibility).toBeNull();
+    expect(body.data.accessibilityAsOf).toBeNull();
+  });
+});

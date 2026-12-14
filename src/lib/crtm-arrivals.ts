@@ -14,6 +14,7 @@ import { getWidgetStopTimes, isWidgetStopTimesFresh, resolveWidgetStopCodes } fr
 import type { WidgetStopTimes } from './crtm-widget';
 import { getTeleindicadores, isTeleindicadoresFresh } from './metro-rt';
 import type { TeleindicadoresSnapshot } from './metro-rt';
+import { getAccessibilityMap, crtmStopAccessibility } from './accessibility';
 import { madridWallClock } from './date-utils';
 import { normalizeText } from './text-utils';
 import { CRTM_CONFIG } from './config';
@@ -44,7 +45,10 @@ export async function cercaniasArrivalsResponse(
   allStops: CRTMStop[],
 ): Promise<Response> {
   const stopCode = stop.code;
-  const docs = await getCRTMStopLineDocs(c.env, stop);
+  const [docs, accMap] = await Promise.all([
+    getCRTMStopLineDocs(c.env, stop),
+    getAccessibilityMap(c.env),
+  ]);
   const noScheduleData = noScheduleSummary(docs, stopCode, lineQuery);
   const stopsByCode = stopNameIndex(allStops);
   // el filtro ?line= va a los docs ANTES de calcular: el cap de SCHEDULE_MAX_RESULTS se
@@ -163,6 +167,7 @@ export async function cercaniasArrivalsResponse(
           name: stop.name,
           municipality: stop.municipality,
           zone: stop.zone,
+          ...crtmStopAccessibility(accMap, stop.code),
         },
         date: madridWallClock(now).dateISO,
         windowMin,
@@ -200,7 +205,10 @@ export async function widgetArrivalsResponse(
   allStops: CRTMStop[],
 ): Promise<Response> {
   const stopCode = stop.code;
-  const codStops = await resolveWidgetStopCodes(c.env, stopCode);
+  const [codStops, accMap] = await Promise.all([
+    resolveWidgetStopCodes(c.env, stopCode),
+    getAccessibilityMap(c.env),
+  ]);
   // Paralelo: un poste puede resolver a 8_ y 9_ (modos del widget) y cada await encadenado
   // sumaba hasta FETCH_TIMEOUT_MS; el orden de los items lo marca el sort por estimatedISO
   const settled = await Promise.all(codStops.map((code) => getWidgetStopTimes(code)));
@@ -313,6 +321,7 @@ export async function widgetArrivalsResponse(
           name: stop.name,
           municipality: stop.municipality,
           zone: stop.zone,
+          ...crtmStopAccessibility(accMap, stop.code),
         },
         date: madridWallClock(now).dateISO,
         windowMin,
@@ -379,6 +388,8 @@ async function teleindicadoresResponse(
   snapshot: TeleindicadoresSnapshot,
 ): Promise<Response> {
   const boardLabels = [...new Set(snapshot.arrivals.map((a) => a.line))];
+  // memoizado por isolate: el tablón de metro ya lee lines:all y docs, este no añade lectura
+  const accMap = await getAccessibilityMap(c.env);
   const [linesAllSettled, docsSettled] = await Promise.allSettled([
     getCRTMLinesAll(c.env),
     getMetroLineDocsByLabels(c.env, boardLabels),
@@ -442,6 +453,7 @@ async function teleindicadoresResponse(
           name: stop.name,
           municipality: stop.municipality,
           zone: stop.zone,
+          ...crtmStopAccessibility(accMap, stop.code),
         },
         date: madridWallClock(now).dateISO,
         windowMin,

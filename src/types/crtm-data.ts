@@ -103,6 +103,23 @@ export interface CRTMMetroTIMap {
   byCode: Record<string, number>;
 }
 
+// Grado de accesibilidad de una parada/estación (ANDROID_PETICIONES.md §6): campo
+// GRADOACCESIBILIDAD (T/P/N) de las capas *_Estaciones del ArcGIS del CRTM, publicadas
+// por lotes → el dato viaja con su fecha (asOf). 'none' en bus = poste sin acondicionar,
+// no "no pares ahí" (la UI lo aclara). null = sin dato, NUNCA se supone
+export type StopAccessibility = 'total' | 'partial' | 'none';
+
+// Artefacto crtm:accessibility (lo escribe el pipeline; OPCIONAL como crtm:metro:ti-map):
+// byCode = códigos CRTM (4_*, 10_*, r_*, bus numérico — joins directos por código salvo
+// cercanías, que va por nombre+distancia), emtByStopId = join por nombre+distancia de la
+// capa M6 (la numeración 6_* del CRTM no es el stopId EMT)
+export interface CRTMAccessibilityMap {
+  generatedAt: string;
+  asOf: string | null; // FECHAACTUAL de las capas (YYYY-MM-DD), la más antigua
+  byCode: Record<string, StopAccessibility>;
+  emtByStopId: Record<string, StopAccessibility>;
+}
+
 // Horarios conservados de la última publicación con datos: el feed actual declara la ruta
 // pero no publica sus trips (retención del pipeline, applyRetention)
 export interface CRTMRetained {

@@ -13,6 +13,12 @@ import { cacheableHeaders, noStoreHeaders } from '../lib/cache-headers';
 import { normalizeText } from '../lib/text-utils';
 import { emtStopIndex } from '../lib/search-index';
 import { parseNearbyQuery, nearbyResponse } from '../lib/nearby';
+import {
+  getAccessibilityMap,
+  emtStopAccessibility,
+  emtStopAccessibilityGrade,
+  accessibilityAsOf,
+} from '../lib/accessibility';
 import { EMT_SEARCH_CONFIG } from '../lib/config';
 
 const stops = new Hono<{ Bindings: Env }>();
@@ -78,6 +84,9 @@ stops.get('/search', async (c) => {
     // Índice normalizado del caché (memoizado junto al artefacto): sin él, normalizeText
     // por parada en cada request
     const stopIndex = emtStopIndex(await getCachedStops(c.env));
+    // Grado de accesibilidad (crtm:accessibility, opcional): por parada + una fecha a
+    // nivel data (ANDROID_PETICIONES.md §6)
+    const accMap = await getAccessibilityMap(c.env);
 
     let results: Stop[] = [];
 
@@ -111,7 +120,11 @@ stops.get('/search', async (c) => {
           },
           count: results.length,
           returned: returned.length,
-          stops: returned,
+          stops: returned.map((stop) => ({
+            ...stop,
+            accessibility: emtStopAccessibilityGrade(accMap, stop.stopId),
+          })),
+          accessibilityAsOf: accessibilityAsOf(accMap),
         },
         timestamp: new Date().toISOString(),
       },
@@ -150,6 +163,7 @@ stops.get('/nearby', async (c) => {
     if (query instanceof Response) return query;
 
     const allStops = await getCachedStops(c.env);
+    const accMap = await getAccessibilityMap(c.env);
 
     const results = allStops
       .map((stop) => ({
@@ -162,11 +176,12 @@ stops.get('/nearby', async (c) => {
             stop.coordinates.longitude,
           ),
         ),
+        accessibility: emtStopAccessibilityGrade(accMap, stop.stopId),
       }))
       .filter((stop) => stop.distanceM <= query.radius)
       .sort((a, b) => a.distanceM - b.distanceM);
 
-    return nearbyResponse(c, query, results);
+    return nearbyResponse(c, query, results, { accessibilityAsOf: accessibilityAsOf(accMap) });
   } catch (error) {
     console.error('GET /stops/nearby falló:', error);
     return c.json(
@@ -206,12 +221,16 @@ stops.get('/detail/:stopId', async (c) => {
     }
 
     const detail = await getCachedStopDetail(c.env, stopId);
+    const accMap = await getAccessibilityMap(c.env);
 
     return c.json(
       {
         status: 'success',
         message: 'Detalle de parada recuperado correctamente',
-        data: detail,
+        data: {
+          ...detail,
+          ...emtStopAccessibility(accMap, stopId),
+        },
         timestamp: new Date().toISOString(),
       },
       200,
@@ -292,6 +311,9 @@ stops.get('/arrivals/:stopId', async (c) => {
     }
 
     const arrivals = await getArrivals(c.env, stopId, line || undefined);
+    // La ficha de la app pinta la cabecera con lo que trae el tablón: el grado viaja aquí
+    // para no gastar otra petición en /stops/detail por cada parada abierta (§6)
+    const accMap = await getAccessibilityMap(c.env);
 
     return c.json(
       {
@@ -302,6 +324,7 @@ stops.get('/arrivals/:stopId', async (c) => {
             : 'No hay estimaciones disponibles para esta parada',
         data: {
           stopId,
+          ...emtStopAccessibility(accMap, stopId),
           line: line || null,
           count: arrivals.length,
           arrivals,

@@ -185,3 +185,38 @@ describe('protecciones de /search', () => {
     expect(second.headers.get('Retry-After')).toBe('60');
   });
 });
+
+describe('GET /search con accesibilidad (crtm:accessibility, ANDROID_PETICIONES 6)', () => {
+  const ACC_MAP = {
+    generatedAt: '2026-12-14T05:35:00.000Z',
+    asOf: '2026-05-29',
+    byCode: { '4_12': 'total' as const },
+    emtByStopId: { '5001': 'none' as const },
+  };
+
+  it('las paradas de ambas familias llevan su grado + fecha a nivel data', async () => {
+    const kv = mockKV();
+    kv.set(CRTM_CONFIG.CACHE_KEYS.ACCESSIBILITY, JSON.stringify(ACC_MAP));
+
+    const body = await jsonBody(await app.request('/search?q=sol', {}, seedSearchEnv(kv)));
+
+    for (const stop of body.data.stops.results) {
+      if (stop.source === 'emt') {
+        // stopId 5001 ("Sol - Sevilla") del fixture → none; el resto → null
+        expect(stop.accessibility).toBe(stop.id === '5001' ? 'none' : null);
+      } else {
+        expect(stop.accessibility).toBe(stop.id === '4_12' ? 'total' : null);
+      }
+    }
+    expect(body.data.accessibilityAsOf).toBe('2026-05-29');
+  });
+
+  it('sin artefacto: accessibility null en todas y accessibilityAsOf null', async () => {
+    const body = await jsonBody(await app.request('/search?q=sol', {}, seedSearchEnv()));
+
+    for (const stop of body.data.stops.results) {
+      expect(stop.accessibility).toBeNull();
+    }
+    expect(body.data.accessibilityAsOf).toBeNull();
+  });
+});
