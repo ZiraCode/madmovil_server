@@ -388,6 +388,9 @@ async function teleindicadoresResponse(
   const directionsByLabel = new Map<string, Map<string, number>>();
   if (docsSettled.status === 'fulfilled') {
     for (const doc of docsSettled.value) {
+      // los labels están duplicados entre redes (el '1' del bus y el de metro): solo indexamos
+      // los docs de METRO — los items de teleindicadores son siempre de esta red
+      if (doc.network !== 'metro') continue;
       const byHeadsign = new Map<string, number>();
       for (const d of doc.directions) byHeadsign.set(normalizeText(d.headsign), d.id);
       directionsByLabel.set(doc.label, byHeadsign);

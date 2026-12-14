@@ -2532,7 +2532,9 @@ function envMetroTI() {
     ]),
   );
   const lines = [
-    ...crtmLinesAllFixture().lines,
+    // metro PRIMERO y urbanas después: el orden crudo REAL de lines:all en producción
+    // (verificado en vivo 2026-12-14) — sin el filtro por red, el doc de bus con el mismo
+    // label se procesaba en último lugar y sobreescribía la entrada de direcciones de metro
     {
       label: '1',
       routeId: '4__1___',
@@ -2542,6 +2544,7 @@ function envMetroTI() {
       url: null,
       noSchedule: true as const,
     },
+    ...crtmLinesAllFixture().lines,
   ];
   kv.set(CRTM_CONFIG.CACHE_KEYS.LINES_ALL, JSON.stringify({ count: lines.length, lines }));
   kv.set(
@@ -2558,6 +2561,23 @@ function envMetroTI() {
         { id: 1, headsign: 'Pinar de Chamartín', stops: ['4_263'] },
       ],
       noSchedule: { calendarEnd: '20260527', feedVersions: ['v20250527'] },
+    }),
+  );
+  // doc de BUS con el MISMO label '1' (labels duplicados entre redes, como en producción):
+  // el mapa de direcciones del teleindicadores debe indexar solo los docs de metro — si no,
+  // el doc de bus sobreescribía la entrada y dir quedaba null (hallazgo en vivo 2026-12-14)
+  kv.set(
+    `${CRTM_CONFIG.CACHE_KEYS.LINE_PREFIX}9__1__013_`,
+    JSON.stringify({
+      routeId: '9__1__013_',
+      label: '1',
+      name: 'Urbano Alcorcón',
+      network: 'urban',
+      municipality: 'Alcorcón',
+      url: null,
+      directions: [{ id: 0, headsign: 'Urbano Alcorcón', stops: ['09568'] }],
+      services: [],
+      trips: [],
     }),
   );
   kv.set(CRTM_CONFIG.CACHE_KEYS.METRO_TI_MAP, JSON.stringify(crtmMetroTIMapFixture()));
