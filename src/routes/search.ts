@@ -3,6 +3,12 @@ import type { Env } from '../types';
 import { unifiedSearch } from '../lib/search';
 import { emtStopIndex, crtmStopIndex } from '../lib/search-index';
 import { loadArtifactFamilies } from '../lib/artifacts';
+import {
+  getAccessibilityMap,
+  emtStopAccessibilityGrade,
+  crtmStopAccessibilityGrade,
+  accessibilityAsOf,
+} from '../lib/accessibility';
 import { cacheableHeaders } from '../lib/cache-headers';
 import { SEARCH_CONFIG } from '../lib/config';
 
@@ -117,6 +123,17 @@ search.get('/', async (c) => {
     limitStops,
   });
 
+  // Grado de accesibilidad por parada (§6): unifiedSearch sigue siendo puro; el grado se
+  // añade aquí desde el artefacto crtm:accessibility y la fecha va una vez a nivel data
+  const accMap = await getAccessibilityMap(c.env);
+  result.stops.results = result.stops.results.map((stop) => ({
+    ...stop,
+    accessibility:
+      stop.source === 'emt'
+        ? emtStopAccessibilityGrade(accMap, stop.id)
+        : crtmStopAccessibilityGrade(accMap, stop.id),
+  }));
+
   const total = result.lines.count + result.stops.count;
 
   return c.json(
@@ -130,6 +147,7 @@ search.get('/', async (c) => {
         query: rawQuery,
         lines: result.lines,
         stops: result.stops,
+        accessibilityAsOf: accessibilityAsOf(accMap),
         ...(families.degraded.length > 0 ? { degraded: families.degraded } : {}),
       },
       timestamp: new Date().toISOString(),

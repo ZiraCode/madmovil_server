@@ -93,7 +93,12 @@ const KV_KEYS = {
   LINE_PREFIX: 'crtm:line:',
   META: 'crtm:meta',
   METRO_TI_MAP: 'crtm:metro:ti-map',
+  ACCESSIBILITY: 'crtm:accessibility',
 };
+
+// stops:all de la familia EMT (lo escribe el worker desde la API de la EMT,
+// EMT_CONFIG.CACHE_KEYS.STOPS_ALL): el pipeline solo lo LEE para el join de accesibilidad
+const EMT_STOPS_ALL_KEY = 'stops:all';
 
 // Mapa de teleindicadores de Metro (arrivals 4_*): capa M4_Estaciones del ArcGIS del CRTM
 // → 4_<n>→idnumérica de serviciosapp.metromadrid.es. IDESTACION = nuestro código público,
@@ -105,6 +110,133 @@ const METRO_TI = {
   PAGE: 5000,
   MAX_PAGES: 20,
   MIN_ENTRIES: 200,
+};
+
+// Grado de accesibilidad por parada/estación (ANDROID_PETICIONES.md §6): campo
+// GRADOACCESIBILIDAD (T/P/N = total/parcial/no accesible) de las capas *_Estaciones del
+// mismo ArcGIS del CRTM (M4 metro, M5 cercanías, M6 EMT, M8/M9 bus interurbano/urbano,
+// M10 ML). Joins: metro/ML por IDESTACION = nuestro código; bus por CODIGOESTACION =
+// nuestro stop_code (sin padding, verificado con '740'); cercanías por NOMBRE+distancia
+// (la capa usa códigos propios 5_*, no el stop_id Renfe); EMT por NOMBRE+distancia (la
+// capa usa numeración propia 6_2670 ≠ stopId EMT, sin campo puente). El dato es un
+// snapshot por lotes (FECHAACTUAL, hoy uniforme) → el artefacto viaja con su fecha (asOf)
+// y la UI puede decir "según el CRTM, mayo de 2026".
+const ACCESS = {
+  PAGE: 2000,
+  MAX_PAGES: 12,
+  // suelos por capa: una capa vacía/truncada NO debe publicarse (borraría el grado de
+  // toda una red); si una capa falla o queda bajo su suelo, se conserva el artefacto previo
+  MIN: { m4: 200, m5: 90, m6: 4000, m8: 6000, m9: 2500, m10: 30 },
+  // radio del join por nombre: estaciones (M5) generoso (coords GTFS vs capa pueden
+  // diferir por accesos); postes de bus (M6) estrecho, el homónimo lejano debe quedar fuera
+  CERCANIAS_MAX_DIST_M: 2000,
+  EMT_MAX_DIST_M: 150,
+  // tier posicional del join EMT: la capa M6 es un espejo de la red EMT (distancias
+  // poste-a-poste medidas de 1-30 m) pero la EMT renombró ~1.100 paradas con nombre
+  // propio ("Canalejas", "Benavente") y M6 conserva el cruce de calles ("CRUZ-PZA.
+  // CANALEJAS") — sin este tier ese 22% quedaría en null por nombre imposible
+  EMT_POSITIONAL_MAX_DIST_M: 30,
+  // tokens fuera del join por nombre: conectores + TIPOS DE VÍA Y LUGAR (la identidad está
+  // en el nombre de la calle, no en el tipo; la capa M6 los abrevia — AV., Cº, PZA — y la
+  // EMT los escribe completos) + títulos abreviados por la capa (FCO, STA, DR, GRAL) +
+  // todo token de 1 letra (residuos de Nº, Pº, Mª…). Medido: sin esto el join EMT casa
+  // solo el 28% de la red. Mismo espíritu que STOP_NAME_CONNECTORS de crtm-incidents.ts
+  // en el worker (listas separadas por diseño)
+  DROP: new Set([
+    'de',
+    'del',
+    'la',
+    'el',
+    'los',
+    'las',
+    'y',
+    'a',
+    'en',
+    'e',
+    'o',
+    'avenida',
+    'av',
+    'avda',
+    'avd',
+    'paseo',
+    'pso',
+    'psa',
+    'camino',
+    'cno',
+    'calle',
+    'plaza',
+    'pza',
+    'pl',
+    'glorieta',
+    'gta',
+    'carretera',
+    'ctra',
+    'crta',
+    'bulevar',
+    'blvr',
+    'blv',
+    'boulevard',
+    'autopista',
+    'autovia',
+    'via',
+    'puente',
+    'pte',
+    'fuente',
+    'fte',
+    'estacion',
+    'est',
+    'centro',
+    'ctro',
+    'parque',
+    'pque',
+    'colegio',
+    'col',
+    'instituto',
+    'inst',
+    'puerto',
+    'pto',
+    'doctor',
+    'dr',
+    'francisco',
+    'fco',
+    'fcos',
+    'general',
+    'gral',
+    'santa',
+    'sta',
+    'santo',
+    'sto',
+    'senora',
+    'sra',
+    'nuestra',
+    'ntra',
+    'ciudad',
+    'cdad',
+    'teniente',
+    'tte',
+    'capitan',
+    'cte',
+    'profesor',
+    'prof',
+    'hermanos',
+    'hnos',
+    'arquitecto',
+    'arq',
+    'ingeniero',
+    'ing',
+    'numero',
+  ]),
+};
+
+// Alias del join de cercanías: nuestro r_* → IDESTACION de la capa M5. Las convenciones
+// de nombre casan por tokens (Madrid-Atocha Cercanías ↔ MADRID ATOCHA CERCANÍAS), pero
+// cuando un nombre no casa por construcción se fija aquí; los misses de cada run se
+// reportan en counts.accessibility.cercaniasMisses. Sembrados con los 2 misses reales
+// del dry-run del 2026-12-14 (la capa abrevia "C.COM." y "La Serna" es ambiguo contra la
+// estación Fuenlabrada a <2 km del tier de contención)
+const ACCESS_M5_ALIASES = {
+  r_10010: '5_13', // El Barrial-Centro Comercial Pozuelo
+  r_35010: '5_77', // La Serna-Fuenlabrada
 };
 
 const LIMITS = {
@@ -2093,6 +2225,350 @@ async function fetchMunicipalityNames() {
   return map;
 }
 
+// ---------- Accesibilidad por parada (GRADOACCESIBILIDAD de las capas *_Estaciones) ----------
+
+function accessGradeOf(raw) {
+  const v = String(raw ?? '')
+    .trim()
+    .toUpperCase();
+  return v === 'T' ? 'total' : v === 'P' ? 'partial' : v === 'none' || v === 'N' ? 'none' : null;
+}
+
+// minúsculas + sin diacríticos (equivalente del normalizeText del worker; el pipeline no
+// importa código del worker)
+function accessNorm(name) {
+  return String(name ?? '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+// tokens de nombre con separadores como espacio, conectores y tipos de vía fuera, y todo
+// token de 1 letra (residuos de abreviaturas Nº, Pº, Mª…); la clave ordenada además ignora
+// el orden "MATAS, LAS" ↔ "Las Matas"
+function accessTokens(name) {
+  return accessNorm(name)
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length > 1 && !ACCESS.DROP.has(t));
+}
+
+function accessKeyOf(name) {
+  return accessTokens(name).sort().join(' ');
+}
+
+/**
+/**
+ * Grado de una estación de cercanías (M5) para nuestro stop r_*: la capa usa códigos
+ * propios (5_65), no el stop_id Renfe → join por nombre con guarda de distancia.
+ * Tiers: (1) mismo conjunto de tokens (cubre "Madrid-Atocha Cercanías" ↔ "MADRID ATOCHA
+ * CERCANÍAS" y los artículos invertidos "MATAS, LAS" ↔ "Las Matas"), (2) un conjunto
+ * contenido en el otro (cubre "Madrid-Recoletos" ↔ "RECOLETOS"); en ambos casos candidato
+ * ÚNICO dentro del radio. Los alias (ACCESS_M5_ALIASES) casan por código y ganan siempre.
+ * Sin match único → null (sin dato, nunca dudoso).
+ */
+function tokensSubset(small, big) {
+  if (small.size === 0) return false;
+  for (const t of small) if (!big.has(t)) return false;
+  return true;
+}
+
+function resolveCercaniasGrade(stop, m5Candidates) {
+  const alias = ACCESS_M5_ALIASES[stop.code];
+  if (alias) {
+    const hit = m5Candidates.find((r) => r.idest === alias);
+    if (hit) return hit.grade;
+  }
+  if (typeof stop.lat !== 'number' || typeof stop.lon !== 'number') return null;
+  const near = m5Candidates.filter(
+    (r) => haversineM(stop.lat, stop.lon, r.lat, r.lon) <= ACCESS.CERCANIAS_MAX_DIST_M,
+  );
+  if (near.length === 0) return null;
+  const key = accessKeyOf(stop.name);
+  const tier1 = key ? near.filter((r) => r.key === key) : [];
+  if (tier1.length === 1) return tier1[0].grade;
+  const tokens = new Set(accessTokens(stop.name));
+  if (tokens.size > 0) {
+    const tier2 = near.filter(
+      (r) => r.key !== key && (tokensSubset(r.tokens, tokens) || tokensSubset(tokens, r.tokens)),
+    );
+    if (tier2.length === 1) return tier2[0].grade;
+  }
+  return null;
+}
+
+/**
+ * Grado de una parada EMT desde la capa M6 (numeración propia del CRTM, sin campo puente).
+ * Tiers con guarda de distancia y regla de UNANIMIDAD (los postes homónimos de la MISMA
+ * parada matchean todos y comparten bordillo; grados discrepantes → null, nunca dudoso):
+ * 1. igualdad de conjunto de tokens ≤ EMT_MAX_DIST_M (el caso normal);
+ * 2. contención en cualquier dirección ≤ EMT_MAX_DIST_M: la EMT renombró paradas con
+ *    nombre propio ("Benavente") y la capa conserva el cruce ("ATOCHA-PZA.BENAVENTE");
+ * 3. posicional puro ≤ EMT_POSITIONAL_MAX_DIST_M: M6 es un espejo de la red EMT
+ *    (distancias poste-a-poste medidas 1-30 m); cubre renombrados sin relación de tokens.
+ * kind ∈ ok|far|conflict|miss para los counts observables: far = el nombre existe en la
+ * capa pero a más de 150 m (homónimo en otro sitio, lo que el §6 quería evitar).
+ */
+function resolveEmtGrade(stop, m6Records, m6KeySet) {
+  const lat = stop.coordinates.latitude;
+  const lon = stop.coordinates.longitude;
+  // prefiltro bbox (~150 m en grados) antes del haversine: 4.9k paradas × 5k registros
+  const near = [];
+  for (const r of m6Records) {
+    if (Math.abs(r.lat - lat) > 0.002 || Math.abs(r.lon - lon) > 0.003) continue;
+    if (haversineM(lat, lon, r.lat, r.lon) <= ACCESS.EMT_MAX_DIST_M) near.push(r);
+  }
+  const tokens = new Set(accessTokens(stop.name));
+  const key = tokens.size > 0 ? [...tokens].sort().join(' ') : '';
+  let tier = 'equality';
+  let candidates = key ? near.filter((r) => r.key === key) : [];
+  if (candidates.length === 0 && tokens.size > 0) {
+    candidates = near.filter(
+      (r) => r.key !== key && (tokensSubset(r.tokens, tokens) || tokensSubset(tokens, r.tokens)),
+    );
+    tier = 'containment';
+  }
+  if (candidates.length === 0) {
+    candidates = near.filter(
+      (r) => haversineM(lat, lon, r.lat, r.lon) <= ACCESS.EMT_POSITIONAL_MAX_DIST_M,
+    );
+    tier = 'positional';
+  }
+  if (candidates.length === 0) {
+    return { grade: null, kind: key && m6KeySet.has(key) ? 'far' : 'miss', tier: null };
+  }
+  const grade = candidates[0].grade;
+  for (const r of candidates) {
+    if (r.grade !== grade) return { grade: null, kind: 'conflict', tier: null };
+  }
+  return { grade, kind: 'ok', tier };
+}
+
+/**
+ * Artefacto crtm:accessibility: { asOf, byCode (códigos CRTM), emtByStopId (stopIds EMT) }.
+ * Puro: recibe las 6 capas ya descargadas, los stops CRTM DEFINITIVOS (con reinyecciones
+ * de applyRetention) y el stops:all EMT (o null → bloque EMT vacío).
+ * asOf = FECHAACTUAL más antiguo de las capas (YYYY-MM-DD): el snapshot se publica por
+ * lotes y la UI lo muestra como "según el CRTM, <fecha>".
+ */
+export function buildAccessibilityMap(layers, crtStops, emtStops) {
+  const layerCounts = {};
+  const dates = new Set();
+  const collectDates = (rows) => {
+    for (const f of rows) {
+      const d = String(f.attributes?.FECHAACTUAL ?? '').trim();
+      if (/^\d{8}$/.test(d)) dates.add(d);
+    }
+  };
+
+  // Metro/ML: IDESTACION = nuestro código (4_12 Sol, 10_1 Pinar; verificado igual que el
+  // mapa de teleindicadores)
+  const byId = new Map();
+  for (const [layer, prefix] of [
+    ['m4', /^4_/],
+    ['m10', /^10_/],
+  ]) {
+    layerCounts[layer] = (layers[layer] ?? []).length;
+    collectDates(layers[layer] ?? []);
+    for (const f of layers[layer] ?? []) {
+      const a = f.attributes ?? {};
+      const code = String(a.IDESTACION ?? '').trim();
+      const grade = accessGradeOf(a.GRADOACCESIBILIDAD);
+      if (code && prefix.test(code) && grade) byId.set(code, grade);
+    }
+  }
+
+  // Bus interurbano+urbano: CODIGOESTACION = nuestro stop_code sin padding ('740',
+  // '08257' verificados); M8 y M9 se fusionan y un código con grados discrepantes entre
+  // capas queda SIN dato (nunca dudoso)
+  const busByCode = new Map();
+  const busConflicted = new Set();
+  for (const layer of ['m8', 'm9']) {
+    layerCounts[layer] = (layers[layer] ?? []).length;
+    collectDates(layers[layer] ?? []);
+    for (const f of layers[layer] ?? []) {
+      const a = f.attributes ?? {};
+      const code = String(a.CODIGOESTACION ?? '').trim();
+      const grade = accessGradeOf(a.GRADOACCESIBILIDAD);
+      if (!code || !grade || busConflicted.has(code)) continue;
+      if (busByCode.has(code)) {
+        if (busByCode.get(code) !== grade) {
+          busByCode.delete(code);
+          busConflicted.add(code);
+        }
+      } else {
+        busByCode.set(code, grade);
+      }
+    }
+  }
+
+  // Cercanías: candidatos M5 con grado válido y geometría (join por nombre+distancia)
+  layerCounts.m5 = (layers.m5 ?? []).length;
+  collectDates(layers.m5 ?? []);
+  const m5Candidates = [];
+  for (const f of layers.m5 ?? []) {
+    const a = f.attributes ?? {};
+    const grade = accessGradeOf(a.GRADOACCESIBILIDAD);
+    const lat = Number(f.geometry?.y);
+    const lon = Number(f.geometry?.x);
+    if (!grade || !Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    m5Candidates.push({
+      idest: String(a.IDESTACION ?? '').trim(),
+      key: accessKeyOf(a.DENOMINACION),
+      tokens: new Set(accessTokens(a.DENOMINACION)),
+      grade,
+      lat,
+      lon,
+    });
+  }
+
+  const byCode = {};
+  const cercaniasMisses = [];
+  for (const stop of crtStops) {
+    let grade = null;
+    if (/^r_/.test(stop.code)) {
+      grade = resolveCercaniasGrade(stop, m5Candidates);
+      if (grade === null) cercaniasMisses.push(`${stop.code} ${stop.name}`);
+    } else if (/^4_/.test(stop.code) || /^10_/.test(stop.code)) {
+      grade = byId.get(stop.code) ?? null;
+    } else {
+      grade = busByCode.get(stop.code) ?? null;
+    }
+    if (grade) byCode[stop.code] = grade;
+  }
+
+  // EMT: registros de la capa con grado válido y geometría + set de claves para detectar
+  // el caso far (el nombre existe en la capa pero a >150 m: homónimo en otro sitio)
+  layerCounts.m6 = (layers.m6 ?? []).length;
+  collectDates(layers.m6 ?? []);
+  const m6Records = [];
+  const m6KeySet = new Set();
+  for (const f of layers.m6 ?? []) {
+    const a = f.attributes ?? {};
+    const grade = accessGradeOf(a.GRADOACCESIBILIDAD);
+    const lat = Number(f.geometry?.y);
+    const lon = Number(f.geometry?.x);
+    if (!grade || !Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    const key = accessKeyOf(a.DENOMINACION);
+    m6KeySet.add(key);
+    m6Records.push({ key, tokens: new Set(accessTokens(a.DENOMINACION)), grade, lat, lon });
+  }
+
+  const emtByStopId = {};
+  const emt = {
+    resolved: 0,
+    far: 0,
+    conflict: 0,
+    miss: 0,
+    tiers: { equality: 0, containment: 0, positional: 0 },
+  };
+  if (Array.isArray(emtStops)) {
+    for (const stop of emtStops) {
+      const lat = Number(stop?.coordinates?.latitude);
+      const lon = Number(stop?.coordinates?.longitude);
+      if (!stop?.stopId || !Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+      const r = resolveEmtGrade(
+        { name: stop.name, coordinates: { latitude: lat, longitude: lon } },
+        m6Records,
+        m6KeySet,
+      );
+      if (r.kind === 'ok' && r.grade) {
+        emtByStopId[String(stop.stopId)] = r.grade;
+        emt.resolved++;
+        if (r.tier) emt.tiers[r.tier]++;
+      } else emt[r.kind]++;
+    }
+  }
+
+  const asOf =
+    dates.size > 0 ? [...dates].sort()[0].replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3') : null;
+
+  return {
+    asOf,
+    byCode,
+    emtByStopId,
+    counts: {
+      layers: layerCounts,
+      byCode: Object.keys(byCode).length,
+      // misses de cercanías con nombre, para iterar ACCESS_M5_ALIASES con datos reales
+      cercaniasMisses: cercaniasMisses.slice(0, 20),
+      emt,
+    },
+  };
+}
+
+// Suelos del resultado construido: un join roto de forma sistemática (nombre renombrado en
+// masa, cambio de convención de la capa) NO debe publicarse — dejaría en null paradas que
+// ya tenían grado. Se conserva el artefacto previo (patrón ti-map) y el motivo viaja en meta
+const ACCESS_MIN_RESOLVED = {
+  CERCANIAS: 60,
+  EMT: 3000,
+  BYCODE_RATIO: 0.85,
+};
+
+export function accessibilityFloorErrors(built, crtStopCount) {
+  const errors = [];
+  const byCodeMin = Math.floor(crtStopCount * ACCESS_MIN_RESOLVED.BYCODE_RATIO);
+  if (crtStopCount > 0 && built.counts.byCode < byCodeMin) {
+    errors.push(
+      `byCode ${built.counts.byCode} < ${byCodeMin} (${built.counts.cercaniasMisses.length} misses de cercanías)`,
+    );
+  }
+  const cercaniasTotal = Object.keys(built.byCode).filter((c) => /^r_/.test(c)).length;
+  if (cercaniasTotal < ACCESS_MIN_RESOLVED.CERCANIAS) {
+    errors.push(
+      `cercanías resueltas ${cercaniasTotal} < ${ACCESS_MIN_RESOLVED.CERCANIAS} (${built.counts.cercaniasMisses.slice(0, 5).join('; ')})`,
+    );
+  }
+  if (built.counts.emt.resolved < ACCESS_MIN_RESOLVED.EMT) {
+    errors.push(
+      `EMT resueltas ${built.counts.emt.resolved} < ${ACCESS_MIN_RESOLVED.EMT} (miss ${built.counts.emt.miss}, lejos ${built.counts.emt.far}, conflicto ${built.counts.emt.conflict})`,
+    );
+  }
+  return errors;
+}
+
+async function fetchAccessibilityRows(service, withGeometry) {
+  const rows = [];
+  let offset = 0;
+  const outFields = 'IDESTACION%2CCODIGOESTACION%2CDENOMINACION%2CGRADOACCESIBILIDAD%2CFECHAACTUAL';
+  for (let page = 0; page < ACCESS.MAX_PAGES; page++) {
+    const url =
+      `${POSTE_QUERY(service)}?where=1%3D1&outFields=${outFields}` +
+      `&returnGeometry=${withGeometry ? 'true' : 'false'}${withGeometry ? '&outSR=4326' : ''}` +
+      `&resultOffset=${offset}&resultRecordCount=${ACCESS.PAGE}&f=json`;
+    const json = await fetchJson(url, 60000);
+    const features = json.features ?? [];
+    rows.push(...features);
+    if (!json.exceededTransferLimit || features.length === 0) break;
+    offset += features.length;
+  }
+  return rows;
+}
+
+// Pull de las 6 capas *_Estaciones; lanza si una capa falla o queda bajo su suelo (el
+// llamador conserva el artefacto previo)
+async function fetchAccessibilityLayers() {
+  const spec = {
+    m4: { service: 'M4_Red/FeatureServer/0', geo: false },
+    m5: { service: 'M5_Red/FeatureServer/0', geo: true },
+    m6: { service: 'M6_Red/FeatureServer/0', geo: true },
+    m8: { service: 'M8_Red/FeatureServer/0', geo: false },
+    m9: { service: 'M9_Red/FeatureServer/0', geo: false },
+    m10: { service: 'M10_Red/FeatureServer/0', geo: false },
+  };
+  const layers = {};
+  for (const [key, s] of Object.entries(spec)) {
+    const rows = await fetchAccessibilityRows(s.service, s.geo);
+    if (rows.length < ACCESS.MIN[key]) {
+      throw new Error(`capa ${key} con ${rows.length} registros < mínimo ${ACCESS.MIN[key]}`);
+    }
+    layers[key] = rows;
+  }
+  return layers;
+}
+
 function readWranglerConfig() {
   const toml = fs.readFileSync('wrangler.toml', 'utf8');
   const accountId = /^account_id\s*=\s*"([^"]+)"/m.exec(toml)?.[1];
@@ -2395,6 +2871,44 @@ export async function main(argv = process.argv) {
     );
   }
 
+  // Grado de accesibilidad por parada (§6): pull de las 6 capas *_Estaciones del mismo
+  // ArcGIS. Su fallo NO tumba la run — se conserva el artefacto crtm:accessibility previo
+  // (patrón ti-map). El join EMT necesita el stops:all de la familia EMT (lo escribe el
+  // worker, no este pipeline): lectura read-only por KV REST; sin token o sin artefacto,
+  // el bloque EMT queda vacío y se rellena en la siguiente run con token
+  let accessLayers = null;
+  try {
+    console.log('Capas *_Estaciones (grado de accesibilidad T/P/N)...');
+    accessLayers = await fetchAccessibilityLayers();
+    console.log(
+      `accesibilidad: capas ${Object.entries(accessLayers)
+        .map(([k, rows]) => `${k}=${rows.length}`)
+        .join(' ')}`,
+    );
+  } catch (error) {
+    console.warn(
+      `AVISO: capas de accesibilidad no disponibles (${error?.message ?? error}); se conserva el artefacto previo`,
+    );
+  }
+  let emtStopsForAccess = null;
+  if (accessLayers) {
+    if (token) {
+      const raw = await kvGet(cfg, token, EMT_STOPS_ALL_KEY);
+      if (!raw) {
+        console.warn('AVISO: stops:all EMT aún no cacheado; accesibilidad EMT vacía esta run');
+      } else {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) emtStopsForAccess = parsed;
+        } catch {
+          console.warn('AVISO: stops:all EMT ilegible; accesibilidad EMT vacía esta run');
+        }
+      }
+    } else {
+      console.warn('Sin token: join de accesibilidad EMT omitido (se hará en la run real)');
+    }
+  }
+
   const feeds = [];
   const staleCalendarEnd = {};
   const todayYmd = madridTodayYmd();
@@ -2500,6 +3014,39 @@ export async function main(argv = process.argv) {
   console.log(
     `paradas: ${c.stopsKept} referenciadas (de ${c.stopsRaw}); municipio: ${(c.muniCoverage * 100).toFixed(1)}%${c.nnMuni.total > 0 ? ` (NN ml/metro: ${c.nnMuni.resolved}/${c.nnMuni.total})` : ''} | rutas: ${routesSummary} (${c.routesWithoutService} sin servicio) | trips: ${c.trips} | stop_times: ${c.stopTimeRows} | orphans: ${c.orphan.stopRefs}/${c.orphan.routeRefs}/${c.orphan.serviceRefs}`,
   );
+
+  // Accesibilidad: el join M5 (cercanías) se hace sobre los stops DEFINITIVOS (con las
+  // reinyecciones de applyRetention) y el M6 sobre el stops:all EMT leído antes. Suelos
+  // del resultado: si un join pierde de forma sistemática, se conserva el artefacto previo
+  // (patrón ti-map) y el motivo viaja en counts.accessibility para observarlo
+  let accessibility = null;
+  if (accessLayers) {
+    const built = buildAccessibilityMap(accessLayers, artifacts.stops, emtStopsForAccess);
+    const emtT = built.counts.emt;
+    console.log(
+      `accesibilidad: ${built.counts.byCode}/${artifacts.stops.length} paradas CRTM con grado (cercanías sin casar: ${built.counts.cercaniasMisses.length}), EMT ${emtT.resolved} resueltas (igualdad ${emtT.tiers.equality} / contención ${emtT.tiers.containment} / posicional ${emtT.tiers.positional}) / ${emtT.miss} sin nombre / ${emtT.far} homónimas lejos / ${emtT.conflict} en conflicto, asOf ${built.asOf}`,
+    );
+    if (built.counts.cercaniasMisses.length > 0) {
+      console.log(`  misses cercanías: ${built.counts.cercaniasMisses.join(' | ')}`);
+    }
+    const floorErrors = accessibilityFloorErrors(built, artifacts.stops.length);
+    if (floorErrors.length > 0) {
+      for (const e of floorErrors) console.warn(`AVISO: accesibilidad ${e}`);
+      console.warn('AVISO: accesibilidad no publicada esta run; se conserva el artefacto previo');
+      c.accessibility = { keptPrevious: true, ...built.counts };
+    } else {
+      accessibility = {
+        generatedAt: new Date().toISOString(),
+        asOf: built.asOf,
+        byCode: built.byCode,
+        emtByStopId: built.emtByStopId,
+      };
+      c.accessibility = built.counts;
+    }
+  } else {
+    c.accessibility = { keptPrevious: 'capas *_Estaciones no disponibles' };
+  }
+
   if (c.frequencies.trips > 0 || c.frequencies.bands > 0) {
     console.log(
       `frequencies: ${c.frequencies.trips} trips plantilla, ${c.frequencies.bands} bandas → ${c.frequencies.departures.toLocaleString('es')} salidas expandidas en query time (orphans: ${c.frequencies.orphanRefs}, filas inválidas: ${c.frequencies.invalidRows})${c.frequencies.indicativeDocs > 0 ? `; ${c.frequencies.indicativeDocs} doc(s) de catálogo con bandas indicativas` : ''}`,
@@ -2606,6 +3153,9 @@ export async function main(argv = process.argv) {
   if (metroTIMap) {
     writes += await kvPut(cfg, token, KV_KEYS.METRO_TI_MAP, JSON.stringify(metroTIMap));
   }
+  if (accessibility) {
+    writes += await kvPut(cfg, token, KV_KEYS.ACCESSIBILITY, JSON.stringify(accessibility));
+  }
   const chunk = 8;
   for (let i = 0; i < lineValues.length; i += chunk) {
     const part = lineValues.slice(i, i + chunk);
@@ -2613,7 +3163,7 @@ export async function main(argv = process.argv) {
     writes += sizes.reduce((a, b) => a + b, 0);
   }
   console.log(
-    `Escritos ${2 + lineValues.length + (metroTIMap ? 1 : 0)} valores (${mb(writes)}). Purgando claves obsoletas...`,
+    `Escritos ${2 + lineValues.length + (metroTIMap ? 1 : 0) + (accessibility ? 1 : 0)} valores (${mb(writes)}). Purgando claves obsoletas...`,
   );
 
   const existing = await kvListLineKeys(cfg, token);

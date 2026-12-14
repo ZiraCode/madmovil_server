@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import zlib from 'node:zlib';
 import {
+  accessibilityFloorErrors,
   applyRetention,
+  buildAccessibilityMap,
   buildArtifacts,
   buildMetroTIMap,
   buildShapes,
@@ -1754,5 +1756,247 @@ describe('applyRetention (persistencia de líneas sin trips)', () => {
     const art = buildFixture();
     applyRetention(art, { docs: new Map(), stops: [] });
     expect(art.counts.retention).toBeUndefined();
+  });
+});
+
+describe('buildAccessibilityMap (capas *_Estaciones -> grados T/P/N, ANDROID_PETICIONES 6)', () => {
+  const feat = (attrs, geometry = undefined) => ({
+    attributes: { FECHAACTUAL: '20260529', ...attrs },
+    ...(geometry ? { geometry } : {}),
+  });
+  // paradas CRTM: bus numérico, metro 4_, ml 10_, cercanías r_
+  const CRT_STOPS = [
+    { code: '08257', name: 'AV.JUAN CARLOS I-C.C.GETAFE 3', lat: 40.3082, lon: -3.7335 },
+    { code: '12839', name: 'CTRA.M506-AV.CANTUEÑA', lat: 40.2751, lon: -3.7335 },
+    { code: '4_12', name: 'SOL', lat: 40.4169, lon: -3.7035 },
+    { code: '4_62', name: 'NOVICIADO', lat: 40.4257, lon: -3.7068 },
+    { code: '10_1', name: 'PINAR DE CHAMARTIN', lat: 40.4811, lon: -3.6669 },
+    { code: 'r_18000', name: 'Madrid-Atocha Cercanías', lat: 40.4083, lon: -3.6915 },
+    { code: 'r_18133', name: 'Puerto de Navacerrada', lat: 40.7997, lon: -4.0103 },
+    { code: 'r_35010', name: 'La Serna-Fuenlabrada', lat: 40.2821, lon: -3.7951 },
+  ];
+
+  it('joins directos por código: bus con ceros, metro y ML por IDESTACION', () => {
+    const built = buildAccessibilityMap(
+      {
+        m4: [
+          feat({ IDESTACION: '4_12', GRADOACCESIBILIDAD: 'T' }),
+          feat({ IDESTACION: '4_62', GRADOACCESIBILIDAD: 'N' }),
+        ],
+        m10: [feat({ IDESTACION: '10_1', GRADOACCESIBILIDAD: 'T' })],
+        m8: [feat({ CODIGOESTACION: '12839', GRADOACCESIBILIDAD: 'N' })],
+        m9: [feat({ CODIGOESTACION: '08257', GRADOACCESIBILIDAD: 'T' })],
+        m5: [],
+        m6: [],
+      },
+      CRT_STOPS,
+      [],
+    );
+    expect(built.byCode).toEqual({
+      '08257': 'total',
+      12839: 'none',
+      '4_12': 'total',
+      '4_62': 'none',
+      '10_1': 'total',
+    });
+  });
+
+  it('M8 y M9 se fusionan; un código con grados discrepantes queda SIN dato', () => {
+    const built = buildAccessibilityMap(
+      {
+        m4: [],
+        m10: [],
+        m5: [],
+        m6: [],
+        m8: [feat({ CODIGOESTACION: '09999', GRADOACCESIBILIDAD: 'T' })],
+        m9: [feat({ CODIGOESTACION: '09999', GRADOACCESIBILIDAD: 'P' })],
+      },
+      [{ code: '09999', name: 'X', lat: 40.1, lon: -3.1 }],
+      [],
+    );
+    expect(built.byCode).toEqual({});
+  });
+
+  it('M5 por nombre+distancia: tokens con guiones, conectores, artículos invertidos y contención', () => {
+    const m5 = [
+      feat(
+        { IDESTACION: '5_11', DENOMINACION: 'MADRID ATOCHA CERCANÍAS', GRADOACCESIBILIDAD: 'T' },
+        { x: -3.6914, y: 40.4082 },
+      ),
+      feat(
+        { IDESTACION: '5_65', DENOMINACION: 'RECOLETOS', GRADOACCESIBILIDAD: 'N' },
+        { x: -3.6906, y: 40.4183 },
+      ),
+      feat(
+        { IDESTACION: '5_63', DENOMINACION: 'PUERTO NAVACERRADA', GRADOACCESIBILIDAD: 'N' },
+        { x: -4.0105, y: 40.7998 },
+      ),
+      feat(
+        { IDESTACION: '5_44', DENOMINACION: 'MATAS, LAS', GRADOACCESIBILIDAD: 'P' },
+        { x: -4.0105, y: 40.8001 },
+      ),
+      feat(
+        { IDESTACION: '5_77', DENOMINACION: 'SERNA, LA', GRADOACCESIBILIDAD: 'P' },
+        { x: -3.7955, y: 40.2825 },
+      ),
+      feat(
+        { IDESTACION: '5_32', DENOMINACION: 'FUENLABRADA', GRADOACCESIBILIDAD: 'T' },
+        { x: -3.79, y: 40.284 },
+      ),
+    ];
+    const stops = [
+      { code: 'r_18000', name: 'Madrid-Atocha Cercanías', lat: 40.4083, lon: -3.6915 },
+      { code: 'r_18001', name: 'Madrid-Recoletos', lat: 40.4183, lon: -3.6906 },
+      { code: 'r_18133', name: 'Puerto de Navacerrada', lat: 40.7997, lon: -4.0103 },
+      { code: 'r_18134', name: 'Las Matas', lat: 40.8002, lon: -4.0104 },
+      // ambiguo por contención (SERNA, LA y FUENLABRADA a <2 km) -> null + reportado
+      // (r_35010 NO vale para esto: está aliased a 5_77 en ACCESS_M5_ALIASES)
+      { code: 'r_99999', name: 'La Serna-Fuenlabrada', lat: 40.2821, lon: -3.7951 },
+    ];
+    const built = buildAccessibilityMap(
+      { m4: [], m10: [], m8: [], m9: [], m5: m5, m6: [] },
+      stops,
+      [],
+    );
+    expect(built.byCode).toMatchObject({
+      r_18000: 'total',
+      r_18001: 'none',
+      r_18133: 'none',
+      r_18134: 'partial',
+    });
+    expect(built.byCode).not.toHaveProperty('r_99999');
+    expect(built.counts.cercaniasMisses).toContain('r_99999 La Serna-Fuenlabrada');
+  });
+
+  it('alias de cercanías gana al join por nombre (r_35010 -> 5_77)', () => {
+    const m5 = [
+      feat(
+        { IDESTACION: '5_77', DENOMINACION: 'SERNA, LA', GRADOACCESIBILIDAD: 'P' },
+        { x: -3.7955, y: 40.2825 },
+      ),
+      feat(
+        { IDESTACION: '5_32', DENOMINACION: 'FUENLABRADA', GRADOACCESIBILIDAD: 'T' },
+        { x: -3.79, y: 40.284 },
+      ),
+    ];
+    const built = buildAccessibilityMap(
+      { m4: [], m10: [], m8: [], m9: [], m5, m6: [] },
+      [{ code: 'r_35010', name: 'La Serna-Fuenlabrada', lat: 40.2821, lon: -3.7951 }],
+      [],
+    );
+    expect(built.byCode).toMatchObject({ r_35010: 'partial' });
+  });
+
+  it('M6 por nombre+distancia: igualdad con tipos de vía abreviados, contención y posicional; unánime obligatorio', () => {
+    const emt = [
+      {
+        stopId: '4455',
+        name: 'Vital Aza-Ezequiel Solana',
+        coordinates: { latitude: 40.4452, longitude: -3.6455 },
+      },
+      {
+        stopId: '1001',
+        name: 'Avenida Valdemarín-Blanca de Castilla',
+        coordinates: { latitude: 40.47, longitude: -3.7828 },
+      },
+      { stopId: '4025', name: 'Benavente', coordinates: { latitude: 40.4142, longitude: -3.7047 } },
+      {
+        stopId: '4096',
+        name: 'Metro Gran Vía',
+        coordinates: { latitude: 40.4198, longitude: -3.7026 },
+      },
+    ];
+    const m6 = [
+      feat(
+        { DENOMINACION: 'VITAL AZA-EZEQUIEL SOLANA', GRADOACCESIBILIDAD: 'T' },
+        { x: -3.6454, y: 40.4452 },
+      ),
+      feat(
+        { DENOMINACION: 'AV.VALDEMARIN-BLANCA DE CASTILLA', GRADOACCESIBILIDAD: 'N' },
+        { x: -3.7827, y: 40.4701 },
+      ),
+      feat(
+        { DENOMINACION: 'ATOCHA-PZA.BENAVENTE', GRADOACCESIBILIDAD: 'T' },
+        { x: -3.7046, y: 40.4142 },
+      ),
+      feat(
+        { DENOMINACION: 'GRAN VIA-MONTERA', GRADOACCESIBILIDAD: 'T' },
+        { x: -3.7025, y: 40.4199 },
+      ),
+    ];
+    const built = buildAccessibilityMap({ m4: [], m10: [], m8: [], m9: [], m5: [], m6 }, [], emt);
+    expect(built.emtByStopId).toEqual({
+      4455: 'total',
+      1001: 'none',
+      4025: 'total',
+      4096: 'total',
+    });
+    expect(built.counts.emt.tiers).toEqual({ equality: 2, containment: 1, positional: 1 });
+  });
+
+  it('M6: homónimo a >150 m queda fuera (far), y grados discrepantes en el radio -> null', () => {
+    const emt = [
+      {
+        stopId: '1',
+        name: 'Plaza Castilla',
+        coordinates: { latitude: 40.4665, longitude: -3.6896 },
+      },
+      { stopId: '2', name: 'Sevilla', coordinates: { latitude: 40.4142, longitude: -3.7035 } },
+    ];
+    const m6 = [
+      // homónimo en otra zona (mucho más lejos de 150 m)
+      feat({ DENOMINACION: 'PLAZA CASTILLA', GRADOACCESIBILIDAD: 'T' }, { x: -3.5, y: 40.5 }),
+      // dos postes del mismo nombre junto al stop 2 con grados distintos
+      feat({ DENOMINACION: 'SEVILLA-ALCALÁ', GRADOACCESIBILIDAD: 'T' }, { x: -3.7036, y: 40.4142 }),
+      feat({ DENOMINACION: 'SEVILLA-ALCALÁ', GRADOACCESIBILIDAD: 'N' }, { x: -3.7034, y: 40.4143 }),
+    ];
+    const built = buildAccessibilityMap({ m4: [], m10: [], m8: [], m9: [], m5: [], m6 }, [], emt);
+    expect(built.emtByStopId).toEqual({});
+    expect(built.counts.emt.far).toBe(1);
+    expect(built.counts.emt.conflict).toBe(1);
+  });
+
+  it('asOf = FECHAACTUAL más antiguo de las capas, formateado YYYY-MM-DD', () => {
+    const layers = {
+      m4: [
+        { attributes: { IDESTACION: '4_12', GRADOACCESIBILIDAD: 'T', FECHAACTUAL: '20260529' } },
+      ],
+      m10: [],
+      m8: [],
+      m9: [],
+      m5: [],
+      m6: [],
+    };
+    layers.m6 = [
+      {
+        attributes: { DENOMINACION: 'X', GRADOACCESIBILIDAD: 'T', FECHAACTUAL: '20260101' },
+        geometry: { x: -3.7, y: 40.4 },
+      },
+    ];
+    const built = buildAccessibilityMap(layers, [], []);
+    expect(built.asOf).toBe('2026-01-01');
+  });
+
+  it('accessibilityFloorErrors: joins rotos no se publican (se conserva el previo)', () => {
+    const healthy = {
+      byCode: Object.fromEntries(
+        Array.from({ length: 100 }, (_, i) => [i < 30 ? `4_${i}` : `r_${i}`, 'total']),
+      ),
+      counts: {
+        byCode: 100,
+        cercaniasMisses: [],
+        emt: { resolved: 4000, miss: 0, far: 0, conflict: 0 },
+      },
+    };
+    expect(accessibilityFloorErrors(healthy, 110)).toEqual([]);
+    const broken = {
+      byCode: {},
+      counts: {
+        byCode: 0,
+        cercaniasMisses: ['r_1 X'],
+        emt: { resolved: 10, miss: 0, far: 0, conflict: 0 },
+      },
+    };
+    expect(accessibilityFloorErrors(broken, 100).length).toBe(3);
   });
 });

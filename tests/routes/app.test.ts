@@ -208,8 +208,7 @@ describe('rutas retiradas', () => {
   });
 });
 
-function envWithStops() {
-  const kv = mockKV();
+function envWithStops(kv = mockKV()) {
   const stops: Stop[] = [
     {
       stopId: '123',
@@ -1620,5 +1619,106 @@ describe('Cache-Control', () => {
     expect(res.status).toBe(400);
     expect(res.headers.get('Cache-Control')).toBeNull();
     expect(res.headers.get('Vary')).toBe('Origin');
+  });
+});
+
+describe('accesibilidad por parada EMT (crtm:accessibility, ANDROID_PETICIONES 6)', () => {
+  const ACC_MAP = {
+    generatedAt: '2026-12-14T05:35:00.000Z',
+    asOf: '2026-05-29',
+    byCode: {},
+    emtByStopId: { '123': 'total' as const, '211': 'none' as const },
+  };
+
+  it('search: grado por parada + accessibilityAsOf a nivel data; sin artefacto → null', async () => {
+    const sinArtefacto = await jsonBody(
+      await app.request('/stops/search?stopId=123', {}, envWithStops()),
+    );
+    expect(sinArtefacto.data.stops[0].accessibility).toBeNull();
+    expect(sinArtefacto.data.accessibilityAsOf).toBeNull();
+
+    const kv = mockKV();
+    kv.set(CRTM_CONFIG.CACHE_KEYS.ACCESSIBILITY, JSON.stringify(ACC_MAP));
+    const conArtefacto = await jsonBody(
+      await app.request('/stops/search?stopId=123', {}, envWithStops(kv)),
+    );
+    expect(conArtefacto.data.stops[0].accessibility).toBe('total');
+    expect(conArtefacto.data.accessibilityAsOf).toBe('2026-05-29');
+    // parada sin grado en el artefacto → null, nunca se supone
+    const granVia = await jsonBody(
+      await app.request('/stops/search?stopId=456', {}, envWithStops(kv)),
+    );
+    expect(granVia.data.stops[0].accessibility).toBeNull();
+  });
+
+  it('nearby: grado por parada + fecha a nivel data', async () => {
+    const kv = mockKV();
+    kv.set(CRTM_CONFIG.CACHE_KEYS.ACCESSIBILITY, JSON.stringify(ACC_MAP));
+
+    const body = await jsonBody(
+      await app.request('/stops/nearby?lat=1&lon=2&radius=500', {}, envWithStops(kv)),
+    );
+    expect(body.data.stops.length).toBeGreaterThan(0);
+    for (const stop of body.data.stops) {
+      expect(stop.accessibility).toBe(stop.stopId === '123' ? 'total' : null);
+    }
+    expect(body.data.accessibilityAsOf).toBe('2026-05-29');
+  });
+
+  it('detail: accessibility y accessibilityAsOf junto al resto de la parada', async () => {
+    const kv = mockKV();
+    const env = envWithStops(kv);
+    kv.set(CRTM_CONFIG.CACHE_KEYS.ACCESSIBILITY, JSON.stringify(ACC_MAP));
+    env.EMT_CACHE.put(
+      EMT_CONFIG.CACHE_KEYS.ACCESS_TOKEN,
+      JSON.stringify({ accessToken: 'valid-token', expiresAt: Date.now() + 3600_000 }),
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((url: string) => {
+        const body = url.endsWith('/stops/123/detail/') ? stopDetailResponse('123') : null;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify(body ?? { code: '99', description: 'unexpected', data: [] }),
+            { status: 200 },
+          ),
+        );
+      }),
+    );
+
+    const body = await jsonBody(await app.request('/stops/detail/123', {}, env));
+    expect(body.data.stopId).toBe('123');
+    expect(body.data.accessibility).toBe('total');
+    expect(body.data.accessibilityAsOf).toBe('2026-05-29');
+  });
+
+  it('arrivals: el grado viaja en data junto a stopId (la ficha pinta la cabecera con esto)', async () => {
+    const env = mockEnv();
+    env.EMT_CACHE.put(
+      EMT_CONFIG.CACHE_KEYS.ACCESS_TOKEN,
+      JSON.stringify({ accessToken: 'valid-token', expiresAt: Date.now() + 3600_000 }),
+    );
+    env.EMT_CACHE.put(CRTM_CONFIG.CACHE_KEYS.ACCESSIBILITY, JSON.stringify(ACC_MAP));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        const body =
+          method === 'POST' && url.endsWith('/stops/211/arrives/') ? arrivesResponse() : null;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify(body ?? { code: '99', description: 'unexpected', data: [] }),
+            {
+              status: 200,
+            },
+          ),
+        );
+      }),
+    );
+
+    const body = await jsonBody(await app.request('/stops/arrivals/211', {}, env));
+    expect(body.data.stopId).toBe('211');
+    expect(body.data.accessibility).toBe('none');
+    expect(body.data.accessibilityAsOf).toBe('2026-05-29');
   });
 });

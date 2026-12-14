@@ -70,12 +70,15 @@ export function parseNearbyQuery(
 }
 
 /**
- * Respuesta 200 compartida de los endpoints nearby (misma forma y mensajes en EMT y CRTM)
+ * Respuesta 200 compartida de los endpoints nearby (misma forma y mensajes en EMT y CRTM).
+ * `extra` añade campos a nivel data de las respuestas enriquecidas (p. ej. el
+ * accessibilityAsOf de las listas: una fecha por dataset, no por fila)
  */
 export function nearbyResponse<T extends { distanceM: number }>(
   c: Context<{ Bindings: Env }>,
   query: { lat: number; lon: number; radius: number },
   results: T[],
+  extra?: Record<string, unknown>,
 ): Response {
   return c.json(
     {
@@ -88,6 +91,7 @@ export function nearbyResponse<T extends { distanceM: number }>(
         query,
         count: results.length,
         stops: results,
+        ...(extra ?? {}),
       },
       timestamp: new Date().toISOString(),
     },

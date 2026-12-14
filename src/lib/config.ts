@@ -42,6 +42,7 @@ export const CRTM_CONFIG = {
     LINE_PREFIX: 'crtm:line:',
     META: 'crtm:meta',
     METRO_TI_MAP: 'crtm:metro:ti-map',
+    ACCESSIBILITY: 'crtm:accessibility',
   },
   SHAPES_OBJECT_PREFIX: 'line/', // claves R2 del bucket CRTM_SHAPES: line/<routeId>.json
   SEARCH_DEFAULT_LIMIT: 30,

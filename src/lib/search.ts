@@ -1,5 +1,5 @@
 import type { Line } from '../types/emt-data';
-import type { CRTMLineSummary, CRTMNetwork, CRTMStop } from '../types/crtm-data';
+import type { CRTMLineSummary, CRTMNetwork, CRTMStop, StopAccessibility } from '../types/crtm-data';
 import type { IndexedCrtmStop, IndexedEmtStop } from './search-index';
 import { normalizeText } from './text-utils';
 
@@ -60,6 +60,9 @@ export interface SearchStopResult {
   // metro Sol nunca aparece como bus, y una parada de bus nunca aparece como metro
   networks: SearchNetwork[];
   match: StopMatchTier;
+  // Grado de accesibilidad de la parada (ANDROID_PETICIONES.md §6): lo añade la RUTA desde
+  // crtm:accessibility al salir de unifiedSearch (que sigue siendo puro); null = sin dato
+  accessibility: StopAccessibility | null;
 }
 
 export interface UnifiedSearchArgs {
@@ -260,6 +263,8 @@ export function unifiedSearch(args: UnifiedSearchArgs): UnifiedSearchResult {
           lines: entry.stop.lines,
           networks: ['emt'],
           match,
+          // sin dato hasta que la ruta lo rellena desde crtm:accessibility (§6)
+          accessibility: null,
         },
       });
     }
@@ -279,6 +284,8 @@ export function unifiedSearch(args: UnifiedSearchArgs): UnifiedSearchResult {
           lines: stop.lines,
           networks: crtmStopNetworks(stop, networksByLabel),
           match,
+          // sin dato hasta que la ruta lo rellena desde crtm:accessibility (§6)
+          accessibility: null,
         },
       });
     }

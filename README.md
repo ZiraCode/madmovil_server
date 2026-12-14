@@ -36,7 +36,7 @@ JSON API:
 ## What it does
 
 - **Unified search** of lines and stops across all networks in a single request (`GET /search`), with relevance ranking.
-- **Stop pages data**: arrivals in real time, today's theoretical departures and nearby transfers (`GET /connections`).
+- **Stop pages data**: arrivals in real time, today's theoretical departures and nearby transfers (`GET /connections`), plus the CRTM's accessibility grade per stop (`total`/`partial`/`none`, `null` when unknown).
 - **Line pages data**: route geometry in GeoJSON, timetables by direction and service pattern, service alerts.
 - **A catalog of indexable URLs** so the frontend can build dynamic sitemaps (`GET /catalog`).
 - **Favorites sync without accounts**: an encrypted blob per user with TTL, protected by Turnstile at creation.

@@ -36,7 +36,7 @@ reúne detrás de una única API JSON:
 ## Qué hace
 
 - **Búsqueda unificada** de líneas y paradas de todas las redes en una sola petición (`GET /search`), con ranking por relevancia.
-- **Datos para fichas de parada**: llegadas en tiempo real, salidas teóricas de hoy y transbordos cercanos (`GET /connections`).
+- **Datos para fichas de parada**: llegadas en tiempo real, salidas teóricas de hoy y transbordos cercanos (`GET /connections`), más el grado de accesibilidad por parada que publica el CRTM (`total`/`parcial`/`no`, `null` = sin dato).
 - **Datos para fichas de línea**: geometría del recorrido en GeoJSON, horarios por dirección y patrón de servicio, incidencias.
 - **Catálogo de URLs indexables** para que el frontend construya sitemaps dinámicos (`GET /catalog`).
 - **Sincronización de favoritos sin cuentas**: un blob cifrado por usuario con TTL, protegido con Turnstile en la creación.
