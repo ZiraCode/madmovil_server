@@ -48,3 +48,13 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           NAP_API_KEY: ${{ secrets.NAP_API_KEY }}
           NODE_OPTIONS: --max-old-space-size=4096
+
+      # Vigilancia de tarifas (ANDROID_PETICIONES §7): SOLO LECTURA del buscador del BOCM.
+      # Nunca reescribe precios: escribe fares:freshness en KV (lo sirve GET /fares) y
+      # avisa con ::warning:: si hay una resolución del Consorcio que el JSON no conoce.
+      # continue-on-error: un BOCM caído no puede tumbar la ingesta diaria.
+      - name: Chequeo de tarifas (BOCM)
+        continue-on-error: true
+        run: node scripts/check-fares.mjs
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

@@ -38,6 +38,7 @@ JSON API:
 - **Unified search** of lines and stops across all networks in a single request (`GET /search`), with relevance ranking.
 - **Stop pages data**: arrivals in real time, today's theoretical departures and nearby transfers (`GET /connections`), plus the CRTM's accessibility grade per stop (`total`/`partial`/`none`, `null` when unknown).
 - **Line pages data**: route geometry in GeoJSON, timetables by direction and service pattern, service alerts.
+- **Ticket and pass prices** in force for every network (`GET /fares`), transcribed from the official BOCM resolutions and watched daily for new ones; each stop's board says which single tickets are valid there (`stop.singleFares`).
 - **A catalog of indexable URLs** so the frontend can build dynamic sitemaps (`GET /catalog`).
 - **Favorites sync without accounts**: an encrypted blob per user with TTL, protected by Turnstile at creation.
 - Rate limiting per IP and route family, restricted CORS, bot filtering and Cache-Control per response family.
@@ -53,6 +54,7 @@ JSON API:
 | Search | `GET /search?q=&lines=&stops=` |
 | Transfers | `GET /connections/:source/:stopId?radius=` |
 | Catalog | `GET /catalog` |
+| Fares | `GET /fares` |
 | Favorites vault | `POST/GET/PUT/DELETE /api/favorites/vault` |
 | Admin | `POST /admin/refresh-cache` |
 
@@ -82,6 +84,7 @@ serves it with attribution under their terms:
 | **EMT Madrid** ([openapi.emtmadrid.es](https://openapi.emtmadrid.es)) | City bus: stops, lines, timetables, real-time arrivals, incidents | Requires your own credentials from EMT's developer portal; their OpenAPI spec is **not** redistributed here |
 | **CRTM** | GTFS for interurban, urban, Metro Ligero and Metro (public ArcGIS Online items, CRTM's LDA license); real time for bus/ML/metro and Cercanías incidents (CRTM's official widget) | Attribution included in `/crtm/status` and in every response that uses the widget |
 | **Renfe Cercanías** | Official GTFS-RT (CC BY 4.0) and static GTFS via the [NAP](https://nap.transportes.gob.es) (dataset 929) | CC BY 4.0 attribution in real-time responses |
+| **BOCM** ([bocm.es](https://www.bocm.es)) | The CRTM's fare resolutions (annual plus extraordinary), basis of `GET /fares` | Official bulletin of the Comunidad de Madrid; the fare sheet is hand-transcribed from it and the daily CRTM cron watches for new resolutions (it never rewrites prices) |
 | **OpenStreetMap + [Protomaps](https://protomaps.com)** | Base map tiles for the apps (self-hosted on R2, `tiles.madmovil.es`) | `© OpenStreetMap contributors` (ODbL) · fonts under SIL OFL · sprites derived from tangrams (MIT) |
 
 ## Map tiles

@@ -943,6 +943,209 @@ function sortTripTimes(t) {
   }
 }
 
+// ---------- Billete sencillo por parada (ANDROID_PETICIONES.md §7) ----------
+// singleFares: ids de los productos `single` de src/data/fares.json que valen en cada
+// parada (uno por cada tipo de línea que pare). Los calcula la ingesta, como la
+// accesibilidad; los ids NO se renombra nunca: la app los guarda en caché. Los tests
+// (tests/lib/crtm-ingest.test.mjs) verifican que cada id exista de verdad en el JSON.
+
+export const SINGLE_FARE_PRODUCTS = {
+  METRO_A: 'metro-a-single',
+  METRO_NORTE: 'metro-norte-single',
+  METRO_ESTE: 'metro-este-single',
+  METRO_SUR: 'metro-sur-single',
+  METRO_COMBINED: 'metro-ml-combined-single',
+  METRO_OESTE: 'metro-oeste-single',
+  TFM: 'tfm-single',
+  URBAN: 'urban-single',
+  INTERURBAN: 'interurban-single',
+  PARLA: 'tranvia-parla-single',
+};
+
+// orden estable de los ids en stops:all y en el bloque stop de los tablones
+const SINGLE_FARE_ORDER = [
+  SINGLE_FARE_PRODUCTS.METRO_A,
+  SINGLE_FARE_PRODUCTS.METRO_NORTE,
+  SINGLE_FARE_PRODUCTS.METRO_ESTE,
+  SINGLE_FARE_PRODUCTS.METRO_SUR,
+  SINGLE_FARE_PRODUCTS.TFM,
+  SINGLE_FARE_PRODUCTS.METRO_OESTE,
+  SINGLE_FARE_PRODUCTS.PARLA,
+  SINGLE_FARE_PRODUCTS.METRO_COMBINED,
+  SINGLE_FARE_PRODUCTS.URBAN,
+  SINGLE_FARE_PRODUCTS.INTERURBAN,
+];
+
+export function orderSingleFares(ids) {
+  return SINGLE_FARE_ORDER.filter((id) => ids.has(id));
+}
+
+// Tramos concesionales del metro con billete propio: estaciones ENTRE las anclas (ambas
+// incluidas) de la secuencia de la línea. El feed M4 de 2025 no publica MetroNorte,
+// MetroEste ni TFM (L10 termina en Tres Olivos, L7 en Estadio Metropolitano, L9 en Puerta
+// de Arganda): las anclas no aparecen, el bucket queda vacío y el tramo se reporta en
+// counts.fares.tramosAusentes — no hay nada que clasificar mal mientras el feed no los traiga
+const METRO_TRAMOS = [
+  {
+    label: '10',
+    from: 'la granja',
+    to: 'hospital infanta sofia',
+    product: SINGLE_FARE_PRODUCTS.METRO_NORTE,
+  },
+  {
+    label: '7',
+    from: 'barrio del puerto',
+    to: 'hospital del henares',
+    product: SINGLE_FARE_PRODUCTS.METRO_ESTE,
+  },
+  {
+    label: '9',
+    from: 'puerta de arganda',
+    to: 'arganda del rey',
+    product: SINGLE_FARE_PRODUCTS.TFM,
+  },
+];
+
+// Estaciones concretas con billete de subred (MetroSur): la L12 completa y las estaciones
+// intercambiador de L10/L11 que el billete de MetroSur también cubre
+const METRO_STATION_PRODUCTS = [
+  { label: '12', station: null, product: SINGLE_FARE_PRODUCTS.METRO_SUR },
+  { label: '11', station: 'la fortuna', product: SINGLE_FARE_PRODUCTS.METRO_SUR },
+  { label: '10', station: 'joaquin vilumbrales', product: SINGLE_FARE_PRODUCTS.METRO_SUR },
+  { label: '10', station: 'puerta del sur', product: SINGLE_FARE_PRODUCTS.METRO_SUR },
+];
+
+// Metro Ligero por línea: la ML1 se vende como "Metro Zona A" (billete de zona A incluido
+// ML1), ML2/ML3 son MetroOeste y la ML4 es el Tranvía de Parla (billete propio)
+const ML_LINE_PRODUCTS = new Map([
+  ['ML1', SINGLE_FARE_PRODUCTS.METRO_A],
+  ['ML2', SINGLE_FARE_PRODUCTS.METRO_OESTE],
+  ['ML3', SINGLE_FARE_PRODUCTS.METRO_OESTE],
+  ['ML4', SINGLE_FARE_PRODUCTS.PARLA],
+]);
+
+export function normStationName(raw) {
+  return String(raw)
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+/**
+ * Mapa código → Set de ids single para las redes metro/ML, a partir de las secuencias de
+ * las líneas (la dirección más larga) y el zone_id de cada parada. Reglas (tabla de
+ * sencillos del CRTM/BOCM, corregidas por rowspan 2026-12-14):
+ * - subred (MetroNorte/MetroEste/MetroSur/TFM): estación dentro del tramo o del set MetroSur
+ * - resto de estaciones: zone A → sencillo de zona A (con la ML1, vía línea); zona B/C/E
+ *   → combinado (el único billete que cubre el resto de la red); sin zona → sin dato
+ * - una estación de subred en zona A (Puerta de Arganda cuando el feed traiga la TFM)
+ *   admite TAMBIÉN el sencillo de zona A: se reporta en counts.fares.zoneAExtra
+ * Pura para tests: no toca KV ni feeds.
+ */
+export function buildMetroSingleFares({ sequences, nameByCode, zoneByCode }) {
+  const byCode = new Map();
+  const add = (code, id) => {
+    let set = byCode.get(code);
+    if (!set) {
+      set = new Set();
+      byCode.set(code, set);
+    }
+    set.add(id);
+  };
+  const counts = {
+    metroA: 0,
+    norte: 0,
+    este: 0,
+    sur: 0,
+    tfm: 0,
+    combinado: 0,
+    oeste: 0,
+    parla: 0,
+    zoneAExtra: [],
+    tramosAusentes: [],
+    mlUnknown: [],
+  };
+  const metroSequences = sequences.filter((s) => s.network === 'metro');
+  const byLabel = new Map(metroSequences.map((s) => [s.label, s.stops]));
+  const normSeq = (stops) => stops.map((code) => normStationName(nameByCode.get(code) ?? ''));
+
+  // subredes por tramo (anclas inclusivas sobre la secuencia de la línea)
+  for (const tramo of METRO_TRAMOS) {
+    const stops = byLabel.get(tramo.label);
+    if (!stops || stops.length === 0) {
+      counts.tramosAusentes.push(tramo.label);
+      continue;
+    }
+    const names = normSeq(stops);
+    const fromIdx = names.indexOf(tramo.from);
+    const toIdx = names.indexOf(tramo.to);
+    if (fromIdx === -1 || toIdx === -1 || fromIdx > toIdx) {
+      counts.tramosAusentes.push(tramo.label);
+      continue;
+    }
+    for (let i = fromIdx; i <= toIdx; i++) add(stops[i], tramo.product);
+  }
+  // estaciones MetroSur (L12 completa + intercambiadores L10/L11)
+  for (const rule of METRO_STATION_PRODUCTS) {
+    const stops = byLabel.get(rule.label);
+    if (!stops) continue;
+    if (rule.station === null) {
+      for (const code of stops) add(code, rule.product);
+    } else {
+      for (const code of stops) {
+        if (normStationName(nameByCode.get(code) ?? '') === rule.station) add(code, rule.product);
+      }
+    }
+  }
+  // resto de estaciones de metro por corona + extra de zona A en subredes
+  const seen = new Set();
+  for (const { stops } of metroSequences) {
+    for (const code of stops) {
+      if (seen.has(code)) continue;
+      seen.add(code);
+      const bucket = byCode.get(code);
+      const zone = zoneByCode.get(code) ?? null;
+      if (!bucket || bucket.size === 0) {
+        if (zone === 'A') {
+          add(code, SINGLE_FARE_PRODUCTS.METRO_A);
+          counts.metroA++;
+        } else if (zone !== null) {
+          add(code, SINGLE_FARE_PRODUCTS.METRO_COMBINED);
+          counts.combinado++;
+        } // sin zona: sin dato (no se inventa)
+      } else if (zone === 'A') {
+        add(code, SINGLE_FARE_PRODUCTS.METRO_A);
+        counts.zoneAExtra.push(code);
+      }
+    }
+  }
+  // ML por línea (los códigos 10_* son propios de la red: no mezclan con metro)
+  for (const seq of sequences) {
+    if (seq.network !== 'ml') continue;
+    const product = ML_LINE_PRODUCTS.get(seq.label);
+    if (!product) {
+      if (seq.stops.length > 0) counts.mlUnknown.push(seq.label);
+      continue;
+    }
+    for (const code of seq.stops) {
+      add(code, product);
+      if (product === SINGLE_FARE_PRODUCTS.METRO_A) counts.metroA++;
+      else if (product === SINGLE_FARE_PRODUCTS.METRO_OESTE) counts.oeste++;
+      else counts.parla++;
+    }
+  }
+  // los conteos por subred se cierran aquí (ya se añadieron todas las estaciones)
+  for (const set of byCode.values()) {
+    if (set.has(SINGLE_FARE_PRODUCTS.METRO_NORTE)) counts.norte++;
+    if (set.has(SINGLE_FARE_PRODUCTS.METRO_ESTE)) counts.este++;
+    if (set.has(SINGLE_FARE_PRODUCTS.METRO_SUR)) counts.sur++;
+    if (set.has(SINGLE_FARE_PRODUCTS.TFM)) counts.tfm++;
+  }
+  return { byCode, counts };
+}
+
 export function buildArtifacts(feeds, munisByStopCode, options = {}) {
   // Modo catálogo: feeds con calendario caducado (gate de frescura) — se escriben sus
   // líneas/paradas/direcciones/geometría pero SIN services/trips (nunca horarios caducados)
@@ -991,6 +1194,7 @@ export function buildArtifacts(feeds, munisByStopCode, options = {}) {
         muni,
         nnMuni,
         linesSet: new Set(),
+        netsSet: new Set(),
       });
     }
   }
@@ -1208,6 +1412,7 @@ export function buildArtifacts(feeds, munisByStopCode, options = {}) {
       used++;
       for (const si of trip.stopIdxs) {
         stopsArr[si].linesSet.add(route.label);
+        stopsArr[si].netsSet.add(route.network);
         const m = stopsArr[si].muni;
         if (m) muniCounts.set(m, (muniCounts.get(m) ?? 0) + 1);
       }
@@ -1424,6 +1629,50 @@ export function buildArtifacts(feeds, munisByStopCode, options = {}) {
     }))
     .sort((a, b) => a.network.localeCompare(b.network) || compareLabels(a.label, b.label));
 
+  // singleFares (ANDROID_PETICIONES §7): billete(s) sencillo(s) que valen en cada parada.
+  // Metro/ML por clasificador (tramos de subred + coronas); bus por redes que la sirven;
+  // cercanías [] a propósito: las zonas de billete de Renfe (1-7 + Verde) NO son las coronas
+  // del CRTM (verificado 2026-12-14 contra el mapa oficial de Renfe) — la app pinta la tabla
+  // por número de zonas y nunca se adivina la zona de la estación
+  const netsByCode = new Map(stopsArr.map((s) => [s.code, s.netsSet]));
+  const nameByCode = new Map(stopsArr.map((s) => [s.code, s.name]));
+  const zoneByCode = new Map(stopsArr.map((s) => [s.code, s.zone]));
+  const metroSequences = [...lineDocs.values()]
+    .filter((d) => d.network === 'metro' || d.network === 'ml')
+    .map((d) => {
+      const longest = d.directions.reduce(
+        (best, dir) => (dir.stops.length > (best?.stops.length ?? 0) ? dir : best),
+        null,
+      );
+      return { label: d.label, network: d.network, stops: longest ? longest.stops : [] };
+    });
+  const singleFaresMap = buildMetroSingleFares({
+    sequences: metroSequences,
+    nameByCode,
+    zoneByCode,
+  });
+  const busCounts = { urban: 0, interurban: 0, both: 0, cercanias: 0 };
+  for (const stop of stops) {
+    const ids = new Set(singleFaresMap.byCode.get(stop.code) ?? []);
+    const nets = netsByCode.get(stop.code);
+    const isUrban = nets?.has('urban') ?? false;
+    const isInterurban = nets?.has('interurban') ?? false;
+    if (isUrban) ids.add(SINGLE_FARE_PRODUCTS.URBAN);
+    if (isInterurban) ids.add(SINGLE_FARE_PRODUCTS.INTERURBAN);
+    if (isUrban && isInterurban) busCounts.both++;
+    else if (isUrban) busCounts.urban++;
+    else if (isInterurban) busCounts.interurban++;
+    if (nets?.has('cercanias')) busCounts.cercanias++;
+    stop.singleFares = orderSingleFares(ids);
+  }
+  const faresCounts = {
+    ...singleFaresMap.counts,
+    urban: busCounts.urban,
+    interurban: busCounts.interurban,
+    urbanAndInterurban: busCounts.both,
+    cercaniasSinDato: busCounts.cercanias,
+  };
+
   const routesCounts = {};
   for (const r of routesById.values()) routesCounts[r.network] = (routesCounts[r.network] ?? 0) + 1;
   const lineDocsCounts = {};
@@ -1450,6 +1699,7 @@ export function buildArtifacts(feeds, munisByStopCode, options = {}) {
     tripsWithoutTimes: tripsWithoutTimes.count,
     stopsDuplicated: stopsDuplicated.count,
     codeCollisions: codeCollisions.count,
+    fares: faresCounts,
     feedVersions,
   };
 
@@ -1593,6 +1843,13 @@ export function applyRetention(artifacts, previous, options = {}) {
   const validLabels = new Set(artifacts.lines.map((l) => l.label));
   const stopByCode = new Map(artifacts.stops.map((s) => [s.code, s]));
   for (const { route, codes } of carriedCodesByRoute.values()) {
+    // billete de la línea retenida (bus: por red; metro/ML/cercanías no aportan producto aquí)
+    const retainedFareId =
+      route.network === 'urban'
+        ? SINGLE_FARE_PRODUCTS.URBAN
+        : route.network === 'interurban'
+          ? SINGLE_FARE_PRODUCTS.INTERURBAN
+          : null;
     for (const code of codes) {
       const current = stopByCode.get(code);
       if (current) {
@@ -1600,10 +1857,20 @@ export function applyRetention(artifacts, previous, options = {}) {
           current.lines.push(route.label);
           current.lines.sort(compareLabels);
         }
+        if (retainedFareId && !(current.singleFares ?? []).includes(retainedFareId)) {
+          current.singleFares = orderSingleFares(
+            new Set([...(current.singleFares ?? []), retainedFareId]),
+          );
+        }
         continue;
       }
       const prevStop = prevStopByCode.get(code);
       if (prevStop) {
+        // singleFares: bus por red de la línea retenida (el doc previo puede traer labels
+        // extintos: no hereda); metro/ML conservan las del doc previo (el "bucket" de una
+        // estación no cambia con la retención)
+        const retainedFares =
+          retainedFareId !== null ? new Set([retainedFareId]) : new Set(prevStop.singleFares ?? []);
         const entry = {
           code: prevStop.code,
           name: prevStop.name,
@@ -1615,6 +1882,7 @@ export function applyRetention(artifacts, previous, options = {}) {
           lines: [...new Set([...(prevStop.lines ?? []), route.label])]
             .filter((l) => validLabels.has(l))
             .sort(compareLabels),
+          singleFares: orderSingleFares(retainedFares),
         };
         artifacts.stops.push(entry);
         stopByCode.set(code, entry);
@@ -2569,7 +2837,7 @@ async function fetchAccessibilityLayers() {
   return layers;
 }
 
-function readWranglerConfig() {
+export function readWranglerConfig() {
   const toml = fs.readFileSync('wrangler.toml', 'utf8');
   const accountId = /^account_id\s*=\s*"([^"]+)"/m.exec(toml)?.[1];
   const nsMatch =
@@ -2583,11 +2851,11 @@ function readWranglerConfig() {
   return { accountId, namespaceId: nsMatch[1], r2Bucket: r2Match?.[1] ?? null };
 }
 
-function kvValueUrl(cfg, key) {
+export function kvValueUrl(cfg, key) {
   return `https://api.cloudflare.com/client/v4/accounts/${cfg.accountId}/storage/kv/namespaces/${cfg.namespaceId}/values/${encodeURIComponent(key)}`;
 }
 
-async function cfFetch(_cfg, token, url, init) {
+export async function cfFetch(_cfg, token, url, init) {
   const res = await fetch(url, {
     ...init,
     headers: { Authorization: `Bearer ${token}`, ...(init?.headers ?? {}) },
@@ -2608,7 +2876,7 @@ async function cfFetch(_cfg, token, url, init) {
 // reintentar con backoff antes de tumbar la run diaria completa
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 
-async function withRetries(op, label, attempts = 3) {
+export async function withRetries(op, label, attempts = 3) {
   for (let attempt = 1; ; attempt++) {
     try {
       return await op();
@@ -2620,7 +2888,6 @@ async function withRetries(op, label, attempts = 3) {
     }
   }
 }
-export { withRetries };
 
 async function kvGet(cfg, token, key) {
   const { status, body } = await cfFetch(cfg, token, kvValueUrl(cfg, key), {});

@@ -1951,6 +1951,7 @@ function envMetroCatalog() {
         zone: null,
         municipality: 'Madrid',
         lines: ['1'],
+        singleFares: ['metro-a-single'],
       },
     ]),
   );
@@ -2528,6 +2529,7 @@ function envMetroTI() {
         zone: null,
         municipality: 'Madrid',
         lines: ['1'],
+        singleFares: ['metro-a-single'],
       },
     ]),
   );
@@ -3028,5 +3030,63 @@ describe('accesibilidad por parada (crtm:accessibility, ANDROID_PETICIONES 6)', 
     const body = await jsonBody(res);
     expect(body.data.stops[0].accessibility).toBeNull();
     expect(body.data.accessibilityAsOf).toBeNull();
+  });
+});
+
+describe('singleFares en el bloque stop de los tablones (ANDROID_PETICIONES 7)', () => {
+  beforeEach(() => {
+    vi.setSystemTime(new Date(CRTM_TEST_NOW));
+    __resetWidgetCache();
+  });
+
+  afterEach(() => {
+    __resetWidgetCache();
+    vi.unstubAllGlobals();
+  });
+
+  it('bus (widget): ids de los singles que valen en el poste, junto a zone', async () => {
+    const widget = envWidget();
+    vi.stubGlobal('fetch', widgetFetchMock());
+
+    const bus = await jsonBody(await app.request('/crtm/stops/arrivals/09568', {}, widget.env));
+    expect(bus.data.stop.singleFares).toEqual(['interurban-single']);
+
+    // un poste con urbanas E interurbanas trae los dos ids
+    const mixto = await jsonBody(await app.request('/crtm/stops/arrivals/09999', {}, widget.env));
+    expect(mixto.data.stop.singleFares).toEqual(['interurban-single', 'urban-single']);
+  });
+
+  it('ML: la parada de MetroOeste lleva su billete de subred', async () => {
+    const widget = envWidget();
+    vi.stubGlobal('fetch', widgetFetchMock());
+
+    const ml = await jsonBody(await app.request('/crtm/stops/arrivals/10_5', {}, widget.env));
+    expect(ml.data.stop.singleFares).toEqual(['metro-oeste-single']);
+  });
+
+  it('metro (teleindicadores): la estación de zona A lleva su sencillo', async () => {
+    vi.stubGlobal('fetch', tiFetchMock(CRTM_TEST_NOW, 'ok', { widget: true }));
+    const metro = envMetroTI();
+
+    const board = await jsonBody(await app.request('/crtm/stops/arrivals/4_263', {}, metro.env));
+    expect(board.data.stop.singleFares).toEqual(['metro-a-single']);
+  });
+
+  it('cercanías → [] (zonas de Renfe ≠ coronas, verificadas 2026-12-14) y back-compat sin campo', async () => {
+    // el fixture de cercanías no lleva singleFares, como los artefactos escritos antes de
+    // esta entrega: [] es a la vez el caso cercanías y el de back-compat, nunca se supone
+    vi.stubGlobal('fetch', rtFetchMock());
+    const kv = mockKV();
+    kv.set(CRTM_CONFIG.CACHE_KEYS.STOPS_ALL, JSON.stringify(crtmCercaniasStopsFixture()));
+    kv.set(CRTM_CONFIG.CACHE_KEYS.LINES_ALL, JSON.stringify(crtmCercaniasLinesAllFixture()));
+    for (const doc of crtmCercaniasDocsFixture()) {
+      kv.set(`${CRTM_CONFIG.CACHE_KEYS.LINE_PREFIX}${doc.routeId}`, JSON.stringify(doc));
+    }
+    __resetRealtimeCache();
+
+    const res = await app.request('/crtm/stops/arrivals/r_18000', {}, mockEnv(kv));
+    expect(res.status).toBe(200);
+    const body = await jsonBody(res);
+    expect(body.data.stop.singleFares).toEqual([]);
   });
 });

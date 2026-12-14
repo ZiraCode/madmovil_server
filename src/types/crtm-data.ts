@@ -14,6 +14,9 @@ export interface CRTMStop {
   zone: string | null;
   municipality: string | null;
   lines: string[]; // labels de las líneas que sirven la parada
+  singleFares?: string[]; // ids de productos single válidos en la parada (ANDROID_PETICIONES §7):
+  // los calcula la ingesta (uno por cada tipo de línea que pare); [] = sin dato, nunca se supone.
+  // Opcional porque los artefactos previos al 2026-12-14 no lo llevan: el worker sirve []
 }
 
 // Item de crtm:lines:all (chips del frontend)
