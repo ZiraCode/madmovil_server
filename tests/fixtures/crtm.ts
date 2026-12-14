@@ -24,6 +24,7 @@ export function crtmStopsFixture(): CRTMStop[] {
       zone: 'A',
       municipality: 'Madrid',
       lines: ['421'],
+      singleFares: ['interurban-single'],
     },
     {
       code: '09999',
@@ -34,6 +35,7 @@ export function crtmStopsFixture(): CRTMStop[] {
       zone: 'A',
       municipality: 'Madrid',
       lines: ['421'],
+      singleFares: ['interurban-single', 'urban-single'],
     },
     {
       code: '08712',
@@ -44,6 +46,7 @@ export function crtmStopsFixture(): CRTMStop[] {
       zone: 'B1',
       municipality: 'Alcorcón',
       lines: ['1'],
+      singleFares: ['urban-single'],
     },
     {
       code: '10_5',
@@ -54,6 +57,7 @@ export function crtmStopsFixture(): CRTMStop[] {
       zone: 'B1',
       municipality: 'Pozuelo de Alarcón',
       lines: ['ML2'],
+      singleFares: ['metro-oeste-single'],
     },
   ];
 }

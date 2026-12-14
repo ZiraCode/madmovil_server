@@ -38,6 +38,7 @@ reúne detrás de una única API JSON:
 - **Búsqueda unificada** de líneas y paradas de todas las redes en una sola petición (`GET /search`), con ranking por relevancia.
 - **Datos para fichas de parada**: llegadas en tiempo real, salidas teóricas de hoy y transbordos cercanos (`GET /connections`), más el grado de accesibilidad por parada que publica el CRTM (`total`/`parcial`/`no`, `null` = sin dato).
 - **Datos para fichas de línea**: geometría del recorrido en GeoJSON, horarios por dirección y patrón de servicio, incidencias.
+- **Precios de billetes y abonos en vigor** de todas las redes (`GET /fares`), transcritos de las resoluciones del BOCM y vigilados a diario; el tablón de cada parada dice qué billetes sencillos valen en ella (`stop.singleFares`).
 - **Catálogo de URLs indexables** para que el frontend construya sitemaps dinámicos (`GET /catalog`).
 - **Sincronización de favoritos sin cuentas**: un blob cifrado por usuario con TTL, protegido con Turnstile en la creación.
 - Rate limiting por IP y familia de rutas, CORS restringido, filtro de bots y Cache-Control por familia de respuesta.
@@ -53,6 +54,7 @@ reúne detrás de una única API JSON:
 | Buscador | `GET /search?q=&lines=&stops=` |
 | Transbordos | `GET /connections/:source/:stopId?radius=` |
 | Catálogo | `GET /catalog` |
+| Tarifas | `GET /fares` |
 | Vault de favoritos | `POST/GET/PUT/DELETE /api/favorites/vault` |
 | Administración | `POST /admin/refresh-cache` |
 
@@ -83,6 +85,7 @@ sirve con atribución conforme a sus términos:
 | **EMT Madrid** ([openapi.emtmadrid.es](https://openapi.emtmadrid.es)) | Bus urbano: paradas, líneas, horarios, llegadas en tiempo real, incidencias | Requiere credenciales propias del portal de desarrolladores de la EMT; su spec OpenAPI **no** se redistribuye aquí |
 | **CRTM** | GTFS de interurbanos, urbanos, Metro Ligero y Metro (items públicos de ArcGIS Online, licencia LDA del CRTM); tiempo real de bus/ML/metro e incidencias de Cercanías (widget oficial del CRTM) | Atribución incluida en `/crtm/status` y en las respuestas que usan el widget |
 | **Renfe Cercanías** | GTFS-RT oficial (CC BY 4.0) y GTFS estático vía el [NAP](https://nap.transportes.gob.es) (dataset 929) | Atribución CC BY 4.0 en las respuestas de tiempo real |
+| **BOCM** ([bocm.es](https://www.bocm.es)) | Las resoluciones de tarifas del CRTM (anuales y extraordinarias), base de `GET /fares` | Boletín oficial de la Comunidad de Madrid; la hoja de precios se transcribe a mano del BOCM y el cron diario del CRTM vigila si sale una resolución nueva (nunca reescribe precios) |
 | **OpenStreetMap + [Protomaps](https://protomaps.com)** | Teselas del mapa base para las apps (autohospedadas en R2, `tiles.madmovil.es`) | `© OpenStreetMap contributors` (ODbL) · fuentes con licencia SIL OFL · sprites derivados de tangrams (MIT) |
 
 ## Teselas del mapa

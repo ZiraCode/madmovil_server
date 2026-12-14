@@ -9,6 +9,7 @@ import { crtm } from './routes/crtm';
 import { search } from './routes/search';
 import { connections } from './routes/connections';
 import { catalog } from './routes/catalog';
+import { fares } from './routes/fares';
 import favoritesVaultRoutes from './routes/favorites-vault';
 import { rateLimitMiddleware } from './middleware/rate-limit';
 import { botFilterMiddleware } from './middleware/bot-filter';
@@ -73,6 +74,7 @@ app.use('/crtm/*', botFilterMiddleware);
 app.use('/search/*', botFilterMiddleware);
 app.use('/connections/*', botFilterMiddleware);
 app.use('/catalog/*', botFilterMiddleware);
+app.use('/fares/*', botFilterMiddleware);
 
 // Rate limiting sobre rutas que consultan la API EMT (60 req/min por IP y grupo).
 // ssrBypass: el SSR de la propia web (X-SSR-Key válido) no consume unidades del limitador
@@ -84,6 +86,8 @@ app.use('/crtm/*', rateLimitMiddleware('crtm', { ssrBypass: true }));
 app.use('/search/*', rateLimitMiddleware('search', { ssrBypass: true }));
 app.use('/connections/*', rateLimitMiddleware('connections', { ssrBypass: true }));
 app.use('/catalog/*', rateLimitMiddleware('catalog', { ssrBypass: true }));
+// /fares comparte el grupo de /lines (petición de la app §7): es un JSON pequeño y cacheable
+app.use('/fares/*', rateLimitMiddleware('lines', { ssrBypass: true }));
 app.use('/admin/*', rateLimitMiddleware('admin'));
 
 // Vault de favoritos (sincronización anónima cifrada E2E): bot-filter + rate limit del grupo vault
@@ -159,6 +163,7 @@ app.route('/crtm', crtm);
 app.route('/search', search);
 app.route('/connections', connections);
 app.route('/catalog', catalog);
+app.route('/fares', fares);
 
 // Vault de favoritos (autorización por código secreto derivado, sin cuentas)
 app.route('/api/favorites', favoritesVaultRoutes);

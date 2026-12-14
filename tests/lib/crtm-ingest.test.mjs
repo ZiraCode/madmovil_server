@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
 import zlib from 'node:zlib';
 import {
   accessibilityFloorErrors,
   applyRetention,
   buildAccessibilityMap,
   buildArtifacts,
+  buildMetroSingleFares,
   buildMetroTIMap,
   buildShapes,
   cleanCercaniasLineName,
@@ -18,12 +20,14 @@ import {
   normalizeColor,
   normalizeRouteUrl,
   normalizeZone,
+  orderSingleFares,
   parseCsvLine,
   parseFrequencies,
   parseGtfsTable,
   parseHms,
   parseShapePoints,
   readZip,
+  SINGLE_FARE_PRODUCTS,
   simplifyPoints,
   splitShapeParts,
   validateArtifacts,
@@ -1756,6 +1760,164 @@ describe('applyRetention (persistencia de líneas sin trips)', () => {
     const art = buildFixture();
     applyRetention(art, { docs: new Map(), stops: [] });
     expect(art.counts.retention).toBeUndefined();
+  });
+
+  it('las paradas de líneas retenidas llevan el single de su red (y fusionan en las comunes)', () => {
+    const art = buildGapFixture();
+    applyRetention(art, {
+      docs: new Map([[prevDoc.routeId, prevDoc]]),
+      stops: prevStops,
+    });
+
+    // parada exclusiva de la retenida: reinyectada con el single interurbano (el doc previo
+    // de producción no llevaría singleFares hasta la primera run con este código)
+    const gamma = art.stops.find((s) => s.code === '00003');
+    expect(gamma.singleFares).toEqual(['interurban-single']);
+
+    // parada común: ya tenía el interurbano por la 8__1___ y la retenida no lo duplica
+    const alpha = art.stops.find((s) => s.code === '00001');
+    expect(alpha.lines).toContain('2');
+    expect(alpha.singleFares).toEqual(['interurban-single']);
+  });
+});
+
+describe('singleFares por parada (ANDROID_PETICIONES 7: billete válido en cada parada)', () => {
+  // Secuencias sintéticas con la topología real de las subredes: L10 con tramo norte y
+  // estaciones MetroSur, L9 con tramo TFM, L12 completa, L11 con La Fortuna y el ML
+  const names = new Map(
+    Object.entries({
+      '4_1': 'Tres Olivos',
+      '4_2': 'La Granja',
+      '4_3': 'Reyes Católicos',
+      '4_4': 'Hospital Infanta Sofía',
+      '4_5': 'Joaquín Vilumbrales',
+      '4_6': 'Aviación Española',
+      '4_10': 'Sainz de Baranda',
+      '4_11': 'Puerta de Arganda',
+      '4_12': 'Arganda del Rey',
+      '4_20': 'Puerta del Sur',
+      '4_21': 'Las Margaritas',
+      '4_30': 'Plaza Elíptica',
+      '4_31': 'La Fortuna',
+      '4_40': 'Estación Sin Zona',
+    }),
+  );
+  const zones = new Map(
+    Object.entries({
+      '4_1': 'A',
+      '4_2': 'B1',
+      '4_3': 'B1',
+      '4_4': 'B1',
+      '4_5': 'B1',
+      '4_6': 'B1',
+      '4_10': 'A',
+      '4_11': 'A',
+      '4_12': 'B2',
+      '4_20': 'B1',
+      '4_21': 'B1',
+      '4_30': 'A',
+      '4_31': 'B1',
+    }),
+  ); // 4_40 sin zona a propósito
+  const sequences = [
+    { label: '10', network: 'metro', stops: ['4_1', '4_2', '4_3', '4_4', '4_5', '4_6'] },
+    { label: '9', network: 'metro', stops: ['4_10', '4_11', '4_12'] },
+    { label: '12', network: 'metro', stops: ['4_20', '4_21'] },
+    { label: '11', network: 'metro', stops: ['4_30', '4_31', '4_40'] },
+    { label: 'ML1', network: 'ml', stops: ['10_1'] },
+    { label: 'ML2', network: 'ml', stops: ['10_2'] },
+    { label: 'ML4', network: 'ml', stops: ['10_4'] },
+  ];
+
+  function fares() {
+    return buildMetroSingleFares({ sequences, nameByCode: names, zoneByCode: zones });
+  }
+
+  // el orden canónico del contrato lo fija orderSingleFares (production usa lo mismo)
+  function ordered(byCode, code) {
+    return orderSingleFares(byCode.get(code) ?? new Set());
+  }
+
+  it('zona A → sencillo de zona A; estación B sin subred → combinado; sin zona → sin dato', () => {
+    const { byCode } = fares();
+    expect(ordered(byCode, '4_1')).toEqual(['metro-a-single']);
+    expect(ordered(byCode, '4_6')).toEqual(['metro-ml-combined-single']);
+    expect(ordered(byCode, '4_40')).toEqual([]); // nunca se supone
+  });
+
+  it('tramos concesionales por anclas (inclusive): norte, TFM y el extra de zona A de Puerta de Arganda', () => {
+    const { byCode, counts } = fares();
+    for (const code of ['4_2', '4_3', '4_4']) {
+      expect(ordered(byCode, code)).toEqual(['metro-norte-single']);
+    }
+    // la ancla de entrada de la TFM está en zona A: admite el sencillo de zona A TAMBIÉN
+    expect(ordered(byCode, '4_11')).toEqual(['metro-a-single', 'tfm-single']);
+    expect(ordered(byCode, '4_12')).toEqual(['tfm-single']);
+    expect(counts.zoneAExtra).toEqual(['4_11']);
+  });
+
+  it('MetroSur: la 12 completa + estaciones intercambiador por nombre exacto', () => {
+    const { byCode } = fares();
+    expect(ordered(byCode, '4_20')).toEqual(['metro-sur-single']);
+    expect(ordered(byCode, '4_21')).toEqual(['metro-sur-single']);
+    expect(ordered(byCode, '4_5')).toEqual(['metro-sur-single']);
+    expect(ordered(byCode, '4_31')).toEqual(['metro-sur-single']);
+  });
+
+  it('ML por línea: ML1 como zona A, ML2/ML3 MetroOeste, ML4 Tranvía de Parla', () => {
+    const { byCode } = fares();
+    expect(ordered(byCode, '10_1')).toEqual(['metro-a-single']);
+    expect(ordered(byCode, '10_2')).toEqual(['metro-oeste-single']);
+    expect(ordered(byCode, '10_4')).toEqual(['tranvia-parla-single']);
+  });
+
+  it('los tramos cuyas anclas no están en el feed quedan ausentes y visibles (M4 2025: norte/este/tfm)', () => {
+    const { counts } = fares();
+    expect(counts.tramosAusentes).toEqual(['7']); // la L7 no viene en las secuencias
+    // y las estaciones de la L7 (si las hubiera) caerían a la regla de coronas, no a este
+  });
+
+  it('buildArtifacts asigna por redes reales: bus urbano/interurbano, ML, metro sin zona → []', () => {
+    const art = buildMetroFixture();
+    const byCode = new Map(art.stops.map((s) => [s.code, s]));
+    // 00001/00002: interurbana (FEED_A); 101: urbana (FEED_B)
+    expect(byCode.get('00001').singleFares).toEqual(['interurban-single']);
+    expect(byCode.get('101').singleFares).toEqual(['urban-single']);
+    // 10_5: ML2 (MetroOeste); 4_100: CHAMARTIN sin zone_id en el fixture → sin dato
+    expect(byCode.get('10_5').singleFares).toEqual(['metro-oeste-single']);
+    expect(byCode.get('4_100').singleFares).toEqual([]);
+    // observable para vigilar la cobertura por bucket
+    expect(art.counts.fares).toMatchObject({
+      tramosAusentes: expect.any(Array),
+      zoneAExtra: expect.any(Array),
+    });
+    expect(art.counts.fares.interurban).toBeGreaterThan(0);
+    expect(art.counts.fares.urban).toBeGreaterThan(0);
+  });
+
+  it('todos los ids que asigna el pipeline existen de verdad en src/data/fares.json', () => {
+    const faresJson = JSON.parse(
+      fs.readFileSync(new URL('../../src/data/fares.json', import.meta.url), 'utf8'),
+    );
+    const ids = new Set(faresJson.products.map((p) => p.id));
+    for (const id of Object.values(SINGLE_FARE_PRODUCTS)) {
+      expect(ids.has(id), `falta el producto ${id} en fares.json`).toBe(true);
+    }
+    // orden estable del contrato (el que viaja en stops:all y en el bloque stop)
+    expect(
+      orderSingleFares(new Set([...Object.values(SINGLE_FARE_PRODUCTS), 'no-existe'])),
+    ).toEqual([
+      'metro-a-single',
+      'metro-norte-single',
+      'metro-este-single',
+      'metro-sur-single',
+      'tfm-single',
+      'metro-oeste-single',
+      'tranvia-parla-single',
+      'metro-ml-combined-single',
+      'urban-single',
+      'interurban-single',
+    ]);
   });
 });
 

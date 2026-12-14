@@ -34,6 +34,15 @@ export const EMT_CONFIG = {
   ARRIVALS_STALE_MAX_AGE_MS: 3 * 60_000, // si la EMT falla tras caducar el TTL, sirve la última estimación hasta 3 min antigua
 } as const;
 
+// Tarifas (GET /fares, ANDROID_PETICIONES.md §7): la hoja de precios es un JSON editado
+// a mano (src/data/fares.json, transcrita del BOCM) y viaja EMPOTRADA en el worker; el
+// cron del CRTM solo VIGILA (scripts/check-fares.mjs) y escribe el estado del chequeo en
+// KV. La clave caduca sola si el cron muere: el server cae al freshness estático del JSON
+export const FARES_CONFIG = {
+  FRESHNESS_KEY: 'fares:freshness', // namespace EMT_CACHE; la escribe el cron, la lee /fares
+  FRESHNESS_TTL_SEC: 45 * 24 * 60 * 60, // 45 días: sobra margen a un cron diario sin mentir si se cae
+} as const;
+
 // Artefactos CRTM en KV: los escribe scripts/crtm-ingest.mjs (TTL 0, refresco explícito del pipeline)
 export const CRTM_CONFIG = {
   CACHE_KEYS: {
@@ -44,6 +53,7 @@ export const CRTM_CONFIG = {
     METRO_TI_MAP: 'crtm:metro:ti-map',
     ACCESSIBILITY: 'crtm:accessibility',
   },
+
   SHAPES_OBJECT_PREFIX: 'line/', // claves R2 del bucket CRTM_SHAPES: line/<routeId>.json
   SEARCH_DEFAULT_LIMIT: 30,
   SEARCH_MAX_LIMIT: 100,
