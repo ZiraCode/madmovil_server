@@ -17,6 +17,7 @@ import { madridInstantFromWall } from '../../src/lib/date-utils';
 import {
   CRTM_TEST_NOW,
   crtmScheduleDocsFixture,
+  crtmRetainedDocFixture,
   crtmTimetableDocFixture,
   crtmMetroFreqDocFixture,
 } from '../fixtures/crtm';
@@ -154,6 +155,35 @@ describe('computeStopDepartures', () => {
     const docs = crtmScheduleDocsFixture();
     const departures = computeStopDepartures(docs, '09568', CRTM_TEST_NOW, 720, 100);
     expect(departures.map((d) => d.time)).toEqual(['10:25']);
+  });
+
+  it('doc retenido: TODAS sus salidas stale aunque el servicio siga activo', () => {
+    // applyRetention del pipeline: horarios de la última publicación con datos (el feed
+    // actual declara la línea sin trips) — el contrato de stale/calendario no cambia
+    const departures = computeStopDepartures(
+      [crtmRetainedDocFixture()],
+      '09568',
+      CRTM_TEST_NOW,
+      7200,
+      100,
+    );
+    expect(departures).toHaveLength(1);
+    expect(departures[0]).toMatchObject({
+      routeId: '8__223___',
+      line: '223',
+      time: '10:45',
+      stale: true,
+    });
+  });
+
+  it('doc retenido combinado con docs normales: solo el retenido marca stale', () => {
+    const docs = [...crtmScheduleDocsFixture(), crtmRetainedDocFixture()];
+    const departures = computeStopDepartures(docs, '09568', CRTM_TEST_NOW, 7200, 100);
+    const retained = departures.filter((d) => d.routeId === '8__223___');
+    const normal = departures.filter((d) => d.routeId !== '8__223___');
+    expect(retained).toHaveLength(1);
+    expect(retained.every((d) => d.stale === true)).toBe(true);
+    expect(normal.every((d) => d.stale === undefined)).toBe(true);
   });
 
   it('limita el número de resultados', () => {

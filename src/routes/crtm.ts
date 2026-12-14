@@ -38,7 +38,7 @@ import { CRTM_CONFIG, CRTM_PATTERNS } from '../lib/config';
 import { parseNearbyQuery, nearbyResponse } from '../lib/nearby';
 import { buildNetworksByLabel, crtmStopNetworks } from '../lib/search';
 const CRTM_ATTRIBUTION =
-  '© Consorcio Regional de Transportes de Madrid (CRTM) · Cercanías: Renfe (datos del NAP, nap.transportes.gob.es) · Tiempo real: Renfe GTFS-RT (CC BY 4.0, data.renfe.com) y widget oficial del CRTM (www.crtm.es)';
+  '© Consorcio Regional de Transportes de Madrid (CRTM) · GTFS interurbano y Cercanías: NAP (nap.transportes.gob.es, Powered by MITRAMS) · Tiempo real: Renfe GTFS-RT (CC BY 4.0, data.renfe.com) y widget oficial del CRTM (www.crtm.es)';
 const INCIDENTS_ATTRIBUTION = 'Incidencias: widget oficial del CRTM (www.crtm.es)';
 
 const crtm = new Hono<{ Bindings: Env }>();
@@ -347,6 +347,20 @@ crtm.get('/stops/schedule/:stopCode', async (c) => {
     const calendarFallback = departures.some((d) => d.stale === true);
     const truncated =
       dateKey !== null && departures.length === CRTM_CONFIG.SCHEDULE_DAY_MAX_RESULTS;
+    // Líneas retenidas: sus salidas son el horario de la última publicación con datos
+    // (el feed actual declara la línea pero no publica sus trips) — salidas ya stale
+    const retainedLines = activeDocs
+      .filter((d) => d.retained)
+      .map((d) => ({
+        label: d.label,
+        routeId: d.routeId,
+        since: d.retained!.since,
+        feedVersion: d.retained!.feedVersion ?? null,
+      }));
+    const retainedNote =
+      retainedLines.length > 0
+        ? ` · ${retainedLines.length} línea(s) con horario retenido de la última publicación del feed`
+        : '';
 
     return c.json(
       {
@@ -354,12 +368,12 @@ crtm.get('/stops/schedule/:stopCode', async (c) => {
         message:
           dateKey !== null
             ? departures.length > 0
-              ? `${departures.length} salida(s) teórica(s) para el ${formatYmd(dateKey)}${truncated ? ' (se muestran las primeras ' + departures.length + ')' : ''}`
+              ? `${departures.length} salida(s) teórica(s) para el ${formatYmd(dateKey)}${truncated ? ' (se muestran las primeras ' + departures.length + ')' : ''}${retainedNote}`
               : noScheduleData
                 ? noScheduleMessage(noScheduleData)
                 : `No hay salidas teóricas para el ${formatYmd(dateKey)}`
             : departures.length > 0
-              ? `${departures.length} salida(s) teórica(s) en los próximos ${windowMin} min`
+              ? `${departures.length} salida(s) teórica(s) en los próximos ${windowMin} min${retainedNote}`
               : noScheduleData
                 ? noScheduleMessage(noScheduleData)
                 : `No hay salidas teóricas en los próximos ${windowMin} min`,
@@ -379,6 +393,8 @@ crtm.get('/stops/schedule/:stopCode', async (c) => {
           ...(calendarFallback ? { calendarFallback: true } : {}),
           // presente si la parada pertenece a líneas de red(es) sin horarios oficiales (modo catálogo)
           ...(noScheduleData ? { noScheduleData } : {}),
+          // presente si alguna línea sirve horario retenido (feed sin sus trips)
+          ...(retainedLines.length > 0 ? { retained: retainedLines } : {}),
         },
         timestamp: new Date().toISOString(),
       },
@@ -520,6 +536,8 @@ crtm.get('/lines/detail/:id', async (c) => {
         ...(doc.color ? { color: doc.color } : {}),
         ...(doc.textColor ? { textColor: doc.textColor } : {}),
         ...(doc.noSchedule ? { noSchedule: doc.noSchedule } : {}),
+        // horarios de la última publicación con datos (feed actual sin trips de la línea)
+        ...(doc.retained ? { retained: doc.retained } : {}),
         tripCount: doc.trips?.length ?? 0,
         directions: doc.directions.map((d) => ({
           id: d.id,
@@ -595,6 +613,8 @@ crtm.get('/lines/timetable/:id', async (c) => {
         municipality: doc.municipality,
         // red en modo catálogo: first/last/trips nulos (sin horarios oficiales)
         ...(doc.noSchedule ? { noSchedule: doc.noSchedule } : {}),
+        // horarios de la última publicación con datos (feed actual sin trips de la línea)
+        ...(doc.retained ? { retained: doc.retained } : {}),
         directions: buildLineTimetable(doc).map((d) => ({
           ...d,
           // dest modal por trip (canónico del widget) > cabecera resuelta > headsign GTFS
@@ -603,13 +623,19 @@ crtm.get('/lines/timetable/:id', async (c) => {
       };
     });
     const noScheduleOnly = docs.length > 0 && docs.every((d) => d.noSchedule);
+    const noTripsOnly = noScheduleOnly && docs.some((d) => d.noSchedule?.reason === 'no-trips');
+    const retainedCount = docs.filter((d) => d.retained).length;
 
     return c.json(
       {
         status: 'success',
         message: noScheduleOnly
-          ? 'Sin horarios oficiales para esta línea (feed CRTM sin calendario vigente)'
-          : 'Horarios de línea recuperados correctamente',
+          ? noTripsOnly
+            ? 'Sin horarios oficiales para esta línea (el feed GTFS no publica sus horarios)'
+            : 'Sin horarios oficiales para esta línea (feed CRTM sin calendario vigente)'
+          : retainedCount > 0
+            ? `Horarios de línea recuperados (${retainedCount} de la última publicación del feed)`
+            : 'Horarios de línea recuperados correctamente',
         data: {
           query: id,
           count: lines.length,
