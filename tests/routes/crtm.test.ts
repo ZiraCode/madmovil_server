@@ -21,10 +21,13 @@ import {
   crtmRenfeRealtimeFixture,
   crtmWidgetStopTimesFixture,
   crtmWidgetGetStopsFixture,
+  crtmMetroTIMapFixture,
+  metroTeleindicadoresBodyFixture,
 } from '../fixtures/crtm';
 import { __resetRealtimeCache } from '../../src/lib/crtm-rt';
 import { __resetWidgetCache } from '../../src/lib/crtm-widget';
 import { __resetIncidentsInflight } from '../../src/lib/crtm-incidents';
+import { __resetTeleindicadoresCache } from '../../src/lib/metro-rt';
 import { madridWallClock } from '../../src/lib/date-utils';
 import type { CRTMLineDoc, CRTMService } from '../../src/types/crtm-data';
 
@@ -682,6 +685,103 @@ describe('modo catálogo: red sin horarios (feed stale)', () => {
       'Valdecarros',
       'Pinar de Chamartín',
     ]);
+  });
+
+  it('timetable de catálogo con indicativeFreq: bandas aproximadas por dirección, nunca horarios', async () => {
+    // doc con indicativeFreq (frequencies.txt del feed caducado, escrito por el pipeline):
+    // la respuesta las formatea (HH:MM + minutos de intervalo) sin materializar salidas
+    const kv = mockKV();
+    kv.set(CRTM_CONFIG.CACHE_KEYS.STOPS_ALL, JSON.stringify(crtmStopsFixture()));
+    kv.set(
+      CRTM_CONFIG.CACHE_KEYS.LINES_ALL,
+      JSON.stringify({
+        count: 1,
+        lines: [
+          {
+            label: '1',
+            routeId: '4__1_____',
+            name: 'Pinar de Chamartín - Valdecarros',
+            network: 'metro',
+            municipality: 'Madrid',
+            url: null,
+            noSchedule: true,
+          },
+        ],
+      }),
+    );
+    kv.set(
+      `${CRTM_CONFIG.CACHE_KEYS.LINE_PREFIX}4__1_____`,
+      JSON.stringify({
+        routeId: '4__1_____',
+        label: '1',
+        name: 'Pinar de Chamartín - Valdecarros',
+        network: 'metro',
+        municipality: 'Madrid',
+        url: null,
+        noSchedule: { calendarEnd: '20260527', feedVersions: ['20250527'] },
+        indicativeFreq: {
+          feedVersions: ['20250527'],
+          directions: [
+            {
+              id: 0,
+              patterns: [
+                {
+                  days: [1, 1, 1, 1, 1, 0, 0],
+                  bands: [
+                    { from: 21600, to: 25200, headway: 300 },
+                    { from: 25200, to: 34200, headway: 150 },
+                  ],
+                },
+                { days: [0, 0, 0, 0, 0, 1, 1], bands: [{ from: 23400, to: 77400, headway: 420 }] },
+              ],
+            },
+            {
+              id: 1,
+              patterns: [
+                {
+                  days: [1, 1, 1, 1, 1, 1, 1],
+                  bands: [{ from: 93600, to: 95400, headway: 540 }],
+                },
+              ],
+            },
+          ],
+        },
+        directions: [
+          { id: 0, headsign: 'Valdecarros', stops: ['4_263'] },
+          { id: 1, headsign: 'Pinar de Chamartín', stops: ['4_263'] },
+        ],
+      }),
+    );
+    const res = await app.request('/crtm/lines/timetable/4__1_____', {}, mockEnv(kv));
+
+    expect(res.status).toBe(200);
+    const body = await jsonBody(res);
+    expect(body.message).toContain('frecuencias aproximadas');
+    const line = body.data.lines[0];
+    expect(line.indicativeFreq.feedVersions).toEqual(['20250527']);
+    expect(line.indicativeFreq.directions).toHaveLength(2);
+    expect(line.indicativeFreq.directions[0]).toEqual({
+      id: 0,
+      headsign: 'Valdecarros',
+      patterns: [
+        {
+          days: [1, 1, 1, 1, 1, 0, 0],
+          bands: [
+            { from: '06:00', to: '07:00', headwayMin: 5 },
+            { from: '07:00', to: '09:30', headwayMin: 3 }, // 150 s redondea a 3 min
+          ],
+        },
+        { days: [0, 0, 0, 0, 0, 1, 1], bands: [{ from: '06:30', to: '21:30', headwayMin: 7 }] },
+      ],
+    });
+    // banda de madrugada ≥24:00 en convención GTFS
+    expect(line.indicativeFreq.directions[1].patterns[0].bands[0]).toEqual({
+      from: '26:00',
+      to: '26:30',
+      headwayMin: 9,
+    });
+    // first/last siguen nulos: las bandas NO son horarios materializados
+    expect(line.directions.every((d: { first: null }) => d.first === null)).toBe(true);
   });
 
   it('status muestra el feed como catalogOnly', async () => {
@@ -2379,6 +2479,218 @@ describe('GET /crtm/stops/arrivals/:stopCode (widget CRTM: bus/ML/metro)', () =>
     // 62 = parada EMT (no listada en stops:all CRTM): el bus urbano de Madrid va por /stops/arrivals
     const emt = await app.request('/crtm/stops/arrivals/62', {}, env);
     expect(emt.status).toBe(404);
+  });
+});
+
+// ---------- /crtm/stops/arrivals 4_* (teleindicadores oficiales de Metro de Madrid) ----------
+
+// Mock del API de teleindicadores (estación 168 = Pinar de Chamartín del ti-map fixture).
+// tiMode 'down' rechaza la llamada (degradación al widget); 'empty' devuelve board vacío;
+// 'frozen' emite con fechaHoraEmisionPrevision -11 min (fuente congelada)
+function tiFetchMock(
+  nowMs = CRTM_TEST_NOW,
+  tiMode: 'ok' | 'down' | 'empty' | 'frozen' = 'ok',
+  opts: { widget?: boolean } = {},
+) {
+  const tiBody = metroTeleindicadoresBodyFixture(nowMs, {
+    empty: tiMode === 'empty',
+    frozen: tiMode === 'frozen',
+  });
+  const times = crtmWidgetStopTimesFixture(nowMs);
+  return vi.fn().mockImplementation((url: string | URL) => {
+    const u = new URL(String(url));
+    if (u.pathname.endsWith('/teleindicadores/168')) {
+      if (tiMode === 'down') return Promise.reject(new TypeError('network down'));
+      return Promise.resolve(new Response(JSON.stringify(tiBody), { status: 200 }));
+    }
+    if (opts.widget && u.pathname.endsWith(CRTM_CONFIG.WIDGET.GET_STOP_TIMES)) {
+      const codStop = u.searchParams.get('codStop') ?? '';
+      return Promise.resolve(new Response(JSON.stringify(times[codStop] ?? {}), { status: 200 }));
+    }
+    return Promise.reject(new Error(`URL inesperada: ${u}`));
+  });
+}
+
+// Estación de metro (4_263, Pinar de Chamartín) con mapa de teleindicadores en KV y doc
+// de línea en catálogo con las dos direcciones (para resolver dir por sentido)
+function envMetroTI() {
+  const kv = mockKV();
+  kv.set(
+    CRTM_CONFIG.CACHE_KEYS.STOPS_ALL,
+    JSON.stringify([
+      ...crtmStopsFixture(),
+      {
+        code: '4_263',
+        name: 'Pinar de Chamartín',
+        address: null,
+        lat: 40.4966,
+        lon: -3.6694,
+        zone: null,
+        municipality: 'Madrid',
+        lines: ['1'],
+      },
+    ]),
+  );
+  const lines = [
+    ...crtmLinesAllFixture().lines,
+    {
+      label: '1',
+      routeId: '4__1___',
+      name: 'Metro L1 Pinar de Chamartín - Valdecarros',
+      network: 'metro' as const,
+      municipality: 'Madrid',
+      url: null,
+      noSchedule: true as const,
+    },
+  ];
+  kv.set(CRTM_CONFIG.CACHE_KEYS.LINES_ALL, JSON.stringify({ count: lines.length, lines }));
+  kv.set(
+    `${CRTM_CONFIG.CACHE_KEYS.LINE_PREFIX}4__1___`,
+    JSON.stringify({
+      routeId: '4__1___',
+      label: '1',
+      name: 'Metro L1 Pinar de Chamartín - Valdecarros',
+      network: 'metro',
+      municipality: 'Madrid',
+      url: null,
+      directions: [
+        { id: 0, headsign: 'Valdecarros', stops: ['4_263'] },
+        { id: 1, headsign: 'Pinar de Chamartín', stops: ['4_263'] },
+      ],
+      noSchedule: { calendarEnd: '20260527', feedVersions: ['v20250527'] },
+    }),
+  );
+  kv.set(CRTM_CONFIG.CACHE_KEYS.METRO_TI_MAP, JSON.stringify(crtmMetroTIMapFixture()));
+  kv.set(CRTM_CONFIG.CACHE_KEYS.META, JSON.stringify(crtmMetaFixture()));
+  return { env: mockEnv(kv), kv };
+}
+
+describe('GET /crtm/stops/arrivals/:stopCode (metro: teleindicadores oficiales de Metro)', () => {
+  beforeEach(() => {
+    vi.setSystemTime(new Date(CRTM_TEST_NOW));
+    __resetTeleindicadoresCache();
+    __resetWidgetCache();
+  });
+
+  afterEach(() => {
+    __resetTeleindicadoresCache();
+    __resetWidgetCache();
+    vi.unstubAllGlobals();
+  });
+
+  it('board de teleindicadores: andén, próximo/siguiente, dir resuelto por sentido y routeId por label', async () => {
+    const fetchMock = tiFetchMock();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await app.request('/crtm/stops/arrivals/4_263', {}, envMetroTI().env);
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    const body = await jsonBody(res);
+    expect(body.status).toBe('success');
+    expect(body.data.stop.name).toBe('Pinar de Chamartín');
+    expect(body.message).toContain('3 llegada(s)');
+    expect(body.data.realtime).toMatchObject({
+      available: true,
+      source: 'metro-teleindicadores',
+      feedTimestamp: new Date(CRTM_TEST_NOW).toISOString(),
+    });
+    expect(body.data.attribution).toContain('Metro de Madrid');
+
+    const deps = body.data.departures as Record<string, unknown>[];
+    // +90 min (fuera de window 60) y la de emission -120 s +1 min (ya efectiva) quedan fuera
+    expect(deps).toHaveLength(3);
+    expect(deps[0]).toMatchObject({
+      line: '1',
+      routeId: '4__1___',
+      network: 'metro',
+      lineName: 'PINAR DE CHAMARTIN-VALDECARROS',
+      dest: 'Valdecarros',
+      dir: 0,
+      arrivesInMin: 2,
+      platform: '1',
+      time: '10:17',
+      realtime: true,
+      dayOffset: 0,
+    });
+    expect(deps[0].scheduledISO).toBeNull();
+    expect(deps[0].estimatedISO).toBe(new Date(CRTM_TEST_NOW + 120_000).toISOString());
+    expect(deps[1]).toMatchObject({
+      dest: 'Pinar de Chamartín',
+      dir: 1,
+      arrivesInMin: 5,
+      platform: '2',
+      time: '10:20',
+    });
+    expect(deps[2]).toMatchObject({ dir: 0, arrivesInMin: 12, platform: '1', time: '10:27' });
+
+    // fuente viva: ni una llamada al widget del CRTM
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('crtm.es'))).toBe(false);
+  });
+
+  it('?line= filtra y ?window= recorta el board de teleindicadores', async () => {
+    vi.stubGlobal('fetch', tiFetchMock());
+    const { env } = envMetroTI();
+
+    const all = await app.request('/crtm/stops/arrivals/4_263?line=1', {}, env);
+    expect((await jsonBody(all)).data.count).toBe(3);
+
+    const none = await app.request('/crtm/stops/arrivals/4_263?line=99', {}, env);
+    const noneBody = await jsonBody(none);
+    expect(noneBody.data.count).toBe(0);
+    expect(noneBody.message).toContain('No hay llegadas');
+    expect(noneBody.data.realtime.available).toBe(true); // filtrado, no degradado
+
+    const short = await app.request('/crtm/stops/arrivals/4_263?window=10', {}, env);
+    const shortBody = await jsonBody(short);
+    expect(shortBody.data.count).toBe(2); // +2 y +5; la de +12 se sale de la ventana
+  });
+
+  it('API de teleindicadores caída → degradación al widget del CRTM (flujo previo intacto)', async () => {
+    vi.stubGlobal('fetch', tiFetchMock(CRTM_TEST_NOW, 'down', { widget: true }));
+
+    const res = await app.request('/crtm/stops/arrivals/4_263', {}, envMetroTI().env);
+
+    const body = await jsonBody(res);
+    expect(body.status).toBe('success');
+    expect(body.data.realtime).toMatchObject({ available: true, source: 'crtm-widget' });
+    expect(body.data.count).toBe(2); // L1 en ambos sentidos del fixture del widget
+    expect(body.data.attribution).toContain('widget oficial del CRTM');
+  });
+
+  it('board de teleindicadores vacío → degradación al widget (vacio indistinguible de sin-datos)', async () => {
+    vi.stubGlobal('fetch', tiFetchMock(CRTM_TEST_NOW, 'empty', { widget: true }));
+
+    const res = await app.request('/crtm/stops/arrivals/4_263', {}, envMetroTI().env);
+
+    const body = await jsonBody(res);
+    expect(body.data.realtime.source).toBe('crtm-widget');
+    expect(body.data.count).toBe(2);
+  });
+
+  it('fuente congelada (emission >10 min) → degradación al widget', async () => {
+    vi.stubGlobal('fetch', tiFetchMock(CRTM_TEST_NOW, 'frozen', { widget: true }));
+
+    const res = await app.request('/crtm/stops/arrivals/4_263', {}, envMetroTI().env);
+
+    const body = await jsonBody(res);
+    expect(body.data.realtime.source).toBe('crtm-widget');
+  });
+
+  it('sin crtm:metro:ti-map en KV (pipeline previo) → widget sin tocar la API de Metro', async () => {
+    const fetchMock = tiFetchMock(CRTM_TEST_NOW, 'ok', { widget: true });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { env, kv } = envMetroTI();
+    kv.delete(CRTM_CONFIG.CACHE_KEYS.METRO_TI_MAP);
+    const res = await app.request('/crtm/stops/arrivals/4_263', {}, env);
+
+    const body = await jsonBody(res);
+    expect(body.data.realtime.source).toBe('crtm-widget');
+    // sin mapa no hay llamada a serviciosapp.metromadrid.es
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('metromadrid.es'))).toBe(
+      false,
+    );
   });
 });
 

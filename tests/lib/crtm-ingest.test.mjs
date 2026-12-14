@@ -3,6 +3,7 @@ import zlib from 'node:zlib';
 import {
   applyRetention,
   buildArtifacts,
+  buildMetroTIMap,
   buildShapes,
   cleanCercaniasLineName,
   cleanTripDest,
@@ -10,6 +11,7 @@ import {
   extractGtfsFiles,
   feedCalendarEnd,
   feedIsStale,
+  mergeFreqBands,
   normalizeCercaniasFiles,
   normalizeColor,
   normalizeRouteUrl,
@@ -371,6 +373,107 @@ describe('parseFrequencies', () => {
   });
 });
 
+describe('mergeFreqBands', () => {
+  it('dedup exacto y orden por from; bandas adyacentes no se fusionan', () => {
+    expect(
+      mergeFreqBands([
+        { from: 25200, to: 34200, headway: 300 },
+        { from: 21600, to: 25200, headway: 600 },
+        { from: 25200, to: 34200, headway: 300 },
+      ]),
+    ).toEqual([
+      { from: 21600, to: 25200, headway: 600 },
+      { from: 25200, to: 34200, headway: 300 },
+    ]);
+    // headway distinto = banda distinta aunque solape la franja
+    expect(
+      mergeFreqBands([
+        { from: 600, to: 900, headway: 300 },
+        { from: 600, to: 900, headway: 600 },
+      ]),
+    ).toHaveLength(2);
+  });
+});
+
+describe('buildMetroTIMap (capa M4_Estaciones → API de teleindicadores de Metro)', () => {
+  it('mapea todos los códigos de la estación física al CODIGOEMPRESA de la fila primaria', () => {
+    const map = buildMetroTIMap([
+      {
+        attributes: {
+          IDESTACION: '4_12',
+          CODIGOESTACION: '12',
+          CODIGOCTMESTACIONREDMETRO: '12',
+          CODIGOEMPRESA: '0112',
+        },
+      },
+      {
+        attributes: {
+          IDESTACION: '4_35',
+          CODIGOESTACION: '35',
+          CODIGOCTMESTACIONREDMETRO: '12',
+          CODIGOEMPRESA: '0208',
+        },
+      },
+      {
+        attributes: {
+          IDESTACION: '4_48',
+          CODIGOESTACION: '48',
+          CODIGOCTMESTACIONREDMETRO: '12',
+          CODIGOEMPRESA: '0306',
+        },
+      },
+      {
+        attributes: {
+          IDESTACION: '4_156',
+          CODIGOESTACION: '156',
+          CODIGOCTMESTACIONREDMETRO: '156',
+          CODIGOEMPRESA: '0802',
+        },
+      },
+      {
+        attributes: {
+          IDESTACION: '4_167',
+          CODIGOESTACION: '167',
+          CODIGOCTMESTACIONREDMETRO: '156',
+          CODIGOEMPRESA: '0907',
+        },
+      },
+    ]);
+    // Sol (L1+L2+L3) comparten el id de la fila primaria (0112→112); los CODIGOEMPRESA
+    // de las filas NO primarias (0208/0306) responden vacío en el API → no se usan
+    expect(map.byCode['4_12']).toBe(112);
+    expect(map.byCode['4_35']).toBe(112);
+    expect(map.byCode['4_48']).toBe(112);
+    expect(map.byCode['4_156']).toBe(802);
+    expect(map.byCode['4_167']).toBe(802);
+    expect(map.count).toBe(5);
+  });
+
+  it('grupos sin fila primaria y atributos vacíos quedan sin mapeo (worker cae al widget)', () => {
+    const map = buildMetroTIMap([
+      {
+        attributes: {
+          IDESTACION: '4_999',
+          CODIGOESTACION: '999',
+          CODIGOCTMESTACIONREDMETRO: 'ZZZ',
+          CODIGOEMPRESA: '0907',
+        },
+      },
+      {
+        attributes: {
+          IDESTACION: '',
+          CODIGOESTACION: '',
+          CODIGOCTMESTACIONREDMETRO: '',
+          CODIGOEMPRESA: '',
+        },
+      },
+      { attributes: {} },
+    ]);
+    expect(map.count).toBe(0);
+    expect(map.byCode).toEqual({});
+  });
+});
+
 describe('normalizeZone', () => {
   it('normaliza vacios, prefijos y mayusculas', () => {
     expect(normalizeZone('')).toBeNull();
@@ -720,6 +823,7 @@ describe('buildArtifacts', () => {
     expect(doc.network).toBe('metro');
     expect(doc.color).toBe('58ABE8');
     expect(doc.directions.map((d) => d.id)).toEqual([0, 1]);
+    expect(doc.indicativeFreq).toBeUndefined(); // feed vigente: las bandas viajan en trips.freq, no como indicativas
     const freqTrip = doc.trips.find((t) => t.freq);
     expect(freqTrip.freq).toEqual([
       { from: 6 * 3600, to: 7 * 3600, headway: 600 },
@@ -735,6 +839,7 @@ describe('buildArtifacts', () => {
       departures: 38,
       orphanRefs: 1,
       invalidRows: 3,
+      indicativeDocs: 0, // modo catálogo no activado en este fixture
     });
   });
 
@@ -773,6 +878,33 @@ describe('buildArtifacts', () => {
     expect(doc.trips).toBeUndefined();
     expect(doc.directions.map((d) => d.id)).toEqual([0, 1]);
     expect(doc.directions.find((d) => d.id === 0).stops).toEqual(['4_100', '4_101']);
+
+    // frequencies.txt del feed caducado: bandas INDICATIVAS por dirección (nunca horarios
+    // materializados); las filas inválidas del fixture (BAD/0/to<=from) no entran
+    expect(doc.indicativeFreq).toEqual({
+      feedVersions: ['20260722'],
+      directions: [
+        {
+          id: 0,
+          patterns: [
+            {
+              days: [1, 1, 1, 1, 1, 1, 1],
+              bands: [
+                { from: 21600, to: 25200, headway: 600 },
+                { from: 25200, to: 34200, headway: 300 },
+              ],
+            },
+          ],
+        },
+        {
+          id: 1,
+          patterns: [
+            { days: [1, 1, 1, 1, 1, 1, 1], bands: [{ from: 93600, to: 95400, headway: 900 }] },
+          ],
+        },
+      ],
+    });
+    expect(art.counts.frequencies.indicativeDocs).toBe(1);
 
     const chip = art.lines.find((l) => l.routeId === '4__1_____');
     expect(chip.noSchedule).toBe(true);

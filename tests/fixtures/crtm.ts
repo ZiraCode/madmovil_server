@@ -5,6 +5,7 @@ import type {
   CRTMService,
   CRTMMeta,
   CRTMLineRouteDoc,
+  CRTMMetroTIMap,
 } from '../../src/types/crtm-data';
 import { madridWallClock } from '../../src/lib/date-utils';
 import { shiftDateKey } from '../../src/lib/crtm-schedule';
@@ -1087,6 +1088,60 @@ export function crtmRouteDocFixture(): CRTMLineRouteDoc {
           ],
         },
       },
+    ],
+  };
+}
+
+/**
+ * Mapa 4_<n>→idnumérica de teleindicadores (crtm:metro:ti-map): el pipeline lo escribe
+ * desde la capa M4_Estaciones. 4_263 (Pinar de Chamartín) → 168 para los tests de
+ * arrivals de metro; 4_100 sin entrada cubre el caso "código sin mapa" (degrada al widget)
+ */
+export function crtmMetroTIMapFixture(): CRTMMetroTIMap {
+  return {
+    generatedAt: '2026-12-14T00:11:26.236Z',
+    count: 1,
+    byCode: { '4_263': 168 },
+  };
+}
+
+/**
+ * Cuerpo crudo del API de teleindicadores de Metro (serviciosapp.metromadrid.es) para la
+ * estación 168 (Pinar de Chamartín), tal como responde el backend. Base: now fijo
+ * (CRTM_TEST_NOW), emission ≈ now (opts.frozen: emission -11 min → fuente congelada).
+ * Filas: L1 andén 1 (Valdecarros) proximo 2 + siguiente 12; L1 andén 2 (Pinar) proximo 5;
+ * una a +90 min (fuera de window 60) y una con emission -120 s y proximo 1 (ya efectiva,
+ * estimated -60 s respecto a now: la ruta la filtra).
+ */
+export function metroTeleindicadoresBodyFixture(
+  nowMs: number = CRTM_TEST_NOW,
+  opts: { frozen?: boolean; empty?: boolean } = {},
+): Record<string, unknown> {
+  if (opts.empty) return { Vtelindicadores: [] };
+  const frozenOffset = opts.frozen ? -11 * 60 : 0;
+  const emission = (offsetSec = 0) =>
+    new Date(nowMs + (frozenOffset + offsetSec) * 1000).toISOString();
+  const row = (over: Record<string, unknown>) => ({
+    linea: 1,
+    nombreli: 'PINAR DE CHAMARTIN-VALDECARROS  ',
+    estaciontel: 263,
+    idnumerica: 168,
+    nombreest: 'Pinar de Chamartín',
+    fechaHoraEmisionPrevision: emission(),
+    ...over,
+  });
+  return {
+    Vtelindicadores: [
+      row({ anden: 1, sentido: 'Valdecarros', proximo: 2, siguiente: 12 }),
+      row({ anden: 2, sentido: 'Pinar de Chamartín', proximo: 5, siguiente: null }),
+      row({ anden: 1, sentido: 'Valdecarros', proximo: 90, siguiente: null }),
+      row({
+        anden: 2,
+        sentido: 'Pinar de Chamartín',
+        proximo: 1,
+        siguiente: null,
+        fechaHoraEmisionPrevision: emission(-120),
+      }),
     ],
   };
 }

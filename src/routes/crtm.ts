@@ -18,10 +18,15 @@ import {
   computeStopDepartures,
   computeStopDayDepartures,
   buildLineTimetable,
+  formatIndicativeFreq,
   resolveDirectionDestinations,
   modeDestByDirection,
 } from '../lib/crtm-schedule';
-import { cercaniasArrivalsResponse, widgetArrivalsResponse } from '../lib/crtm-arrivals';
+import {
+  cercaniasArrivalsResponse,
+  widgetArrivalsResponse,
+  metroArrivalsResponse,
+} from '../lib/crtm-arrivals';
 import {
   getCercaniasIncidents,
   resolveIncidentStopCode,
@@ -412,7 +417,10 @@ crtm.get('/stops/schedule/:stopCode', async (c) => {
  * - r_* (Cercanías): tablón teórico GTFS + overlay del GTFS-RT oficial de Renfe (join exacto
  *   por trip_id): retrasos, cancelaciones, andén y posición del tren. Refuerzos SPECIAL_*
  *   que no existen en el horario teórico se inyectan cuando su próxima parada es la estación.
- * - resto (bus interurbano/urbano, ML, metro): API del widget oficial del CRTM (estimaciones
+ * - 4_* (Metro): teleindicadores oficiales de Metro de Madrid (serviciosapp.metromadrid.es,
+ *   la fuente de la app oficial, sin key) vía el mapa 4_<n>→idnumérica del pipeline; andén
+ *   y próximo/siguiente tren por sentido. Sin mapa o fuente caída → widget del CRTM.
+ * - resto (bus interurbano/urbano, ML): API del widget oficial del CRTM (estimaciones
  *   del SAE por línea). El codLine del widget es nuestro routeId GTFS; en bus el modo del
  *   poste (8_/9_) se resuelve y cachea vía GetStops.php.
  * Fuente caída o caduca → tablón teórico con realtime.available: false (200, degradado).
@@ -465,7 +473,9 @@ crtm.get('/stops/arrivals/:stopCode', async (c) => {
 
     return /^r_/.test(stopCode)
       ? await cercaniasArrivalsResponse(c, stop, windowMin, lineQuery, now, allStops)
-      : await widgetArrivalsResponse(c, stop, windowMin, lineQuery, now, allStops);
+      : /^4_/.test(stopCode)
+        ? await metroArrivalsResponse(c, stop, windowMin, lineQuery, now, allStops)
+        : await widgetArrivalsResponse(c, stop, windowMin, lineQuery, now, allStops);
   } catch (error) {
     return crtmErrorResponse(c, error, 'Error al obtener las llegadas de la parada CRTM');
   }
@@ -580,6 +590,8 @@ crtm.get('/lines/detail/:id', async (c) => {
  * GET /crtm/lines/timetable/:id (routeId exacto o label)
  * Primer/último servicio y nº de expediciones por dirección, desglosado por patrón de servicio
  * Horas en formato GTFS: las ≥24:00 son madrugada del mismo día de servicio
+ * Redes en catálogo con frequencies.txt (metro): añade indicativeFreq por línea — bandas
+ * aproximadas por dirección (NO horarios, no se materializan salidas)
  */
 crtm.get('/lines/timetable/:id', async (c) => {
   try {
@@ -605,6 +617,11 @@ crtm.get('/lines/timetable/:id', async (c) => {
     const lines = docs.map((doc) => {
       const destinations = resolveDirectionDestinations(doc, (code) => stopsByCode.get(code));
       const modeDest = modeDestByDirection(doc);
+      const headsignOf = (id: number): string | null =>
+        modeDest[id] ??
+        destinations[id] ??
+        doc.directions.find((d) => d.id === id)?.headsign ??
+        null;
       return {
         label: doc.label,
         routeId: doc.routeId,
@@ -613,6 +630,10 @@ crtm.get('/lines/timetable/:id', async (c) => {
         municipality: doc.municipality,
         // red en modo catálogo: first/last/trips nulos (sin horarios oficiales)
         ...(doc.noSchedule ? { noSchedule: doc.noSchedule } : {}),
+        // catálogo con frequencies.txt (metro): bandas aproximadas por dirección, nunca horarios
+        ...(doc.indicativeFreq
+          ? { indicativeFreq: formatIndicativeFreq(doc.indicativeFreq, headsignOf) }
+          : {}),
         // horarios de la última publicación con datos (feed actual sin trips de la línea)
         ...(doc.retained ? { retained: doc.retained } : {}),
         directions: buildLineTimetable(doc).map((d) => ({
@@ -625,6 +646,7 @@ crtm.get('/lines/timetable/:id', async (c) => {
     const noScheduleOnly = docs.length > 0 && docs.every((d) => d.noSchedule);
     const noTripsOnly = noScheduleOnly && docs.some((d) => d.noSchedule?.reason === 'no-trips');
     const retainedCount = docs.filter((d) => d.retained).length;
+    const indicativeCount = docs.filter((d) => d.indicativeFreq).length;
 
     return c.json(
       {
@@ -632,7 +654,9 @@ crtm.get('/lines/timetable/:id', async (c) => {
         message: noScheduleOnly
           ? noTripsOnly
             ? 'Sin horarios oficiales para esta línea (el feed GTFS no publica sus horarios)'
-            : 'Sin horarios oficiales para esta línea (feed CRTM sin calendario vigente)'
+            : indicativeCount > 0
+              ? 'Sin horarios oficiales para esta línea (feed CRTM sin calendario vigente); se incluyen frecuencias aproximadas del último feed'
+              : 'Sin horarios oficiales para esta línea (feed CRTM sin calendario vigente)'
           : retainedCount > 0
             ? `Horarios de línea recuperados (${retainedCount} de la última publicación del feed)`
             : 'Horarios de línea recuperados correctamente',
