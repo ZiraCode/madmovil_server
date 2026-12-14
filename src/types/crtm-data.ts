@@ -72,6 +72,14 @@ export interface CRTMTrip {
 export interface CRTMNoSchedule {
   calendarEnd: string | null; // YYYYMMDD del último día de servicio publicado (null = sin fechas)
   feedVersions: string[];
+  reason?: 'no-trips'; // ruta declarada sin trips en el feed actual (retención sin datos previos)
+}
+
+// Horarios conservados de la última publicación con datos: el feed actual declara la ruta
+// pero no publica sus trips (retención del pipeline, applyRetention)
+export interface CRTMRetained {
+  since: string; // YYYY-MM-DD del primer día de retención (estable entre runs)
+  feedVersion?: string | null; // versión del feed que escribió los horarios conservados
 }
 
 // Item de crtm:line:<routeId>
@@ -88,6 +96,7 @@ export interface CRTMLineDoc {
   services?: CRTMService[]; // omitidos en modo catálogo (noSchedule)
   trips?: CRTMTrip[]; // omitidos en modo catálogo (noSchedule)
   noSchedule?: CRTMNoSchedule; // presente = modo catálogo (feed stale, sin horarios)
+  retained?: CRTMRetained; // presente = horarios de la última publicación con datos (feed sin trips de la ruta)
 }
 
 // Item de crtm:meta (lo escribe el pipeline al final, como commit)

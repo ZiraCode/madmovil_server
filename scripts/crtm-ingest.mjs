@@ -8,8 +8,14 @@ import { fileURLToPath } from 'node:url';
 
 export const FEEDS = [
   {
+    // Interurbanos desde el NAP (dataset 1160, GTFS-ZIP del MITRAMS) desde 2026-12-14: el
+    // canal ArcGIS publicó la v20261205 con 19 rutas declaradas SIN trips (223/224/224A/226/
+    // 227/229, familia 72x...) y la purga del pipeline borró líneas reales de producción
+    // (ver applyRetention); el NAP sirve la v20261117 completa. Mismo flujo que cercanías.
+    // El itemId de ArcGIS se conserva documentado: 885399f83408473c8d815e40c5e702b7
     network: 'interurban',
-    itemId: '885399f83408473c8d815e40c5e702b7',
+    source: 'nap',
+    datasetId: 1160,
     zipName: 'interurban.zip',
     altZipNames: ['interurbanos.zip'],
     posteService: 'M8_Red/FeatureServer/1',
@@ -103,6 +109,12 @@ const LIMITS = {
 // entra en modo catálogo (líneas/paradas/geometría sin horarios) — nunca se sirven
 // horarios caducados, pero el catálogo de red sigue visible
 const FRESHNESS_MARGIN_DAYS = 30;
+
+// Retención de líneas (applyRetention): una ruta declarada en routes.txt sin trips en el
+// feed actual conserva su último doc conocido (marcado retained, salidas stale) durante
+// como mucho estos días; después degrada a catálogo (noSchedule) para no servir horarios
+// eternos de una línea de verdad suprimida
+export const RETENTION_MAX_DAYS = 60;
 
 // Municipio por vecino más cercano (feeds sin capa Postes): umbral máximo en metros
 const NN_MUNI_MAX_M = 1000;
@@ -1011,6 +1023,7 @@ export function buildArtifacts(feeds, munisByStopCode, options = {}) {
   }
 
   const routeMuni = new Map();
+  const routesWithoutData = new Map();
   for (const [routeId, tripIds] of routeTrips) {
     const route = routesById.get(routeId);
     const muniCounts = new Map();
@@ -1029,11 +1042,18 @@ export function buildArtifacts(feeds, munisByStopCode, options = {}) {
       }
     }
     if (used === 0) {
-      routesById.delete(routeId);
+      // trips declarados pero sin stop_times: el feed no aporta datos usables de la ruta
+      // (se registra para applyRetention en vez de perderla del universo de líneas)
+      routesWithoutData.set(routeId, route);
       routeTrips.delete(routeId);
       continue;
     }
     routeMuni.set(routeId, modeOf(muniCounts));
+  }
+  for (const route of routesById.values()) {
+    // rutas declaradas en routes.txt sin ninguna fila en trips.txt (regresión del feed
+    // v20261205 de ArcGIS: 223/224/224A... declaradas sin viajes) → candidatas a retención
+    if (!routeTrips.has(route.routeId)) routesWithoutData.set(route.routeId, route);
   }
 
   // Heurística de shapes: para cada línea y dirección, el shape del trip con MÁS PARADAS
@@ -1226,7 +1246,191 @@ export function buildArtifacts(feeds, munisByStopCode, options = {}) {
     feedVersions,
   };
 
-  return { stops, lines, lineDocs, shapeSelection, counts };
+  return { stops, lines, lineDocs, shapeSelection, counts, routesWithoutData, catalogNetworks };
+}
+
+/**
+ * Retención de líneas: una ruta declarada en routes.txt sin trips en el feed actual NO
+ * desaparece del universo (regresión real del canal ArcGIS 2026-12-11: la v20261205 dejó
+ * 19 rutas interurbanas sin viajes — 223/224/224A/226/227/229, familia 72x... — y la purga
+ * borró líneas operativas de chips/buscador/fichas/paradas/geometría).
+ *
+ * - Doc previo en KV (última publicación con datos, dentro de la ventana de retención):
+ *   se conserva ÍNTEGRO (services/trips/directions, y su geometría R2 se protege de la
+ *   purga en main) marcado `retained` → el read side sirve sus salidas como stale con el
+ *   motivo claro. La identidad declarada AHORA (label/name/url/color) prevalece; el
+ *   municipio y los horarios viajan del doc previo.
+ * - Sin doc previo (o caducado la retención): entrada de catálogo con
+ *   noSchedule.reason='no-trips' — la línea es visible (chips/buscador/detail) aunque no
+ *   haya horarios conocidos, mismo patrón que las redes en catálogo por calendario.
+ * - stops:all reinyecta las paradas del artefacto anterior servidas solo por líneas
+ *   retenidas y re-añade sus labels a las paradas existentes.
+ *
+ * previous.docs/previous.stops los lee main() de KV ANTES de llamar (solo cuando hay
+ * candidatas); previous.feedVersionByNetwork permite fechar el doc retenido con la
+ * versión del feed que lo escribió (meta de la run anterior).
+ */
+export function applyRetention(artifacts, previous, options = {}) {
+  const {
+    docs: prevDocs = new Map(),
+    stops: prevStops = [],
+    feedVersionByNetwork = {},
+  } = previous ?? {};
+  const now = options.now ?? Date.now();
+  const maxDays = options.retentionMaxDays ?? RETENTION_MAX_DAYS;
+  const catalog = artifacts.catalogNetworks ?? new Set();
+  const gap = [...artifacts.routesWithoutData.values()].filter((r) => !catalog.has(r.network));
+  if (gap.length === 0) return artifacts;
+
+  const todayIso = new Date(now).toISOString().slice(0, 10);
+  const daysBetweenYmd = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86_400_000);
+  const prevStopByCode = new Map(prevStops.map((s) => [s.code, s]));
+  const carried = [];
+  const noScheduleRoutes = [];
+  const feedVersions = artifacts.counts.feedVersions ?? {};
+  // códigos de parada a reinyectar/re-etiquetar por ruta retenida (segunda pasada, con el
+  // universo final de líneas ya conocido para filtrar labels extintos)
+  const carriedCodesByRoute = new Map();
+
+  for (const route of gap) {
+    const prev = prevDocs.get(route.routeId);
+    const withinWindow =
+      prev?.retained?.since === undefined ||
+      daysBetweenYmd(prev.retained.since, todayIso) <= maxDays;
+    const usable =
+      prev &&
+      Array.isArray(prev.services) &&
+      Array.isArray(prev.trips) &&
+      prev.trips.length > 0 &&
+      Array.isArray(prev.directions) &&
+      !prev.noSchedule &&
+      withinWindow;
+
+    if (usable) {
+      const retained = prev.retained ?? {
+        since: todayIso,
+        ...(feedVersionByNetwork[route.network]
+          ? { feedVersion: feedVersionByNetwork[route.network] }
+          : {}),
+      };
+      artifacts.lineDocs.set(route.routeId, {
+        routeId: route.routeId,
+        label: route.label,
+        name: route.name,
+        network: route.network,
+        municipality: prev.municipality ?? null,
+        url: route.url,
+        ...(route.color ? { color: route.color } : {}),
+        ...(route.textColor ? { textColor: route.textColor } : {}),
+        directions: prev.directions,
+        services: prev.services,
+        trips: prev.trips,
+        retained,
+      });
+      artifacts.lines.push({
+        label: route.label,
+        routeId: route.routeId,
+        name: route.name,
+        network: route.network,
+        municipality: prev.municipality ?? null,
+        url: route.url,
+        ...(route.color ? { color: route.color } : {}),
+        ...(route.textColor ? { textColor: route.textColor } : {}),
+      });
+      carried.push(route.routeId);
+
+      // paradas del doc previo: sus códigos (viajan en trips 'code@offset' y directions)
+      const codes = new Set();
+      for (const trip of prev.trips) {
+        for (const entry of trip.stops ?? []) codes.add(String(entry).split('@')[0]);
+      }
+      for (const dir of prev.directions ?? []) {
+        for (const code of dir.stops ?? []) codes.add(code);
+      }
+      carriedCodesByRoute.set(route.routeId, { route, codes, prev });
+    } else {
+      // sin datos previos (o retención caducada): catálogo — la línea EXISTE sin horarios
+      artifacts.lineDocs.set(route.routeId, {
+        routeId: route.routeId,
+        label: route.label,
+        name: route.name,
+        network: route.network,
+        municipality: route.municipality ?? null,
+        url: route.url,
+        ...(route.color ? { color: route.color } : {}),
+        ...(route.textColor ? { textColor: route.textColor } : {}),
+        directions: [],
+        noSchedule: {
+          reason: 'no-trips',
+          calendarEnd: null,
+          feedVersions: feedVersions[route.network] ?? [],
+        },
+      });
+      artifacts.lines.push({
+        label: route.label,
+        routeId: route.routeId,
+        name: route.name,
+        network: route.network,
+        municipality: route.municipality ?? null,
+        url: route.url,
+        ...(route.color ? { color: route.color } : {}),
+        ...(route.textColor ? { textColor: route.textColor } : {}),
+        noSchedule: true,
+      });
+      noScheduleRoutes.push(route.routeId);
+    }
+  }
+
+  // Segunda pasada: fusión de paradas con el universo final de labels (los de las líneas
+  // actuales + retenidas; un label de una línea extinta de la parada previa no viaja)
+  const validLabels = new Set(artifacts.lines.map((l) => l.label));
+  const stopByCode = new Map(artifacts.stops.map((s) => [s.code, s]));
+  for (const { route, codes } of carriedCodesByRoute.values()) {
+    for (const code of codes) {
+      const current = stopByCode.get(code);
+      if (current) {
+        if (!current.lines.includes(route.label)) {
+          current.lines.push(route.label);
+          current.lines.sort(compareLabels);
+        }
+        continue;
+      }
+      const prevStop = prevStopByCode.get(code);
+      if (prevStop) {
+        const entry = {
+          code: prevStop.code,
+          name: prevStop.name,
+          address: prevStop.address ?? null,
+          lat: prevStop.lat ?? null,
+          lon: prevStop.lon ?? null,
+          zone: prevStop.zone ?? null,
+          municipality: prevStop.municipality ?? null,
+          lines: [...new Set([...(prevStop.lines ?? []), route.label])]
+            .filter((l) => validLabels.has(l))
+            .sort(compareLabels),
+        };
+        artifacts.stops.push(entry);
+        stopByCode.set(code, entry);
+      }
+    }
+  }
+
+  // orden y counts coherentes tras la inyección
+  artifacts.lines.sort(
+    (a, b) => a.network.localeCompare(b.network) || compareLabels(a.label, b.label),
+  );
+  artifacts.stops.sort((a, b) => compareLabels(a.code, b.code));
+  const muniResolved = artifacts.stops.filter((s) => s.municipality).length;
+  const lineDocsCounts = {};
+  for (const d of artifacts.lineDocs.values())
+    lineDocsCounts[d.network] = (lineDocsCounts[d.network] ?? 0) + 1;
+  const c = artifacts.counts;
+  c.stopsKept = artifacts.stops.length;
+  c.muniResolved = muniResolved;
+  c.muniCoverage = artifacts.stops.length > 0 ? muniResolved / artifacts.stops.length : 0;
+  c.lineDocs = lineDocsCounts;
+  c.retention = { carried, noSchedule: noScheduleRoutes };
+  return artifacts;
 }
 
 export function validateArtifacts(artifacts) {
@@ -1578,21 +1782,29 @@ export function buildShapes(feeds, lineDocs, shapeSelection, options = {}) {
   return { docs, stats };
 }
 
-export function validateShapes(feedsHaveShapesFile, shapes, prevShapesCount) {
+export function validateShapes(
+  feedsHaveShapesFile,
+  shapes,
+  prevShapesCount,
+  retainedShapesCount = 0,
+) {
   const errors = [];
   if (feedsHaveShapesFile && shapes.stats.routes === 0) {
     errors.push('shapes.txt presente en los feeds pero 0 geometrías utilizables');
   }
   // Un shapes.txt degradado/truncado puede dejar pasar el suelo de 0 geometrías y la purga
-  // posterior borraría TODA la geometría de producción: suelo relativo a la generación anterior
+  // posterior borrar TODA la geometría de producción: suelo relativo a la generación
+  // anterior (las geometrías de líneas retenidas no se reescriben pero siguen en el
+  // bucket → cuentan para el suelo)
+  const effectiveRoutes = shapes.stats.routes + retainedShapesCount;
   if (
     feedsHaveShapesFile &&
     typeof prevShapesCount === 'number' &&
     prevShapesCount >= 50 &&
-    shapes.stats.routes < Math.floor(prevShapesCount * 0.8)
+    effectiveRoutes < Math.floor(prevShapesCount * 0.8)
   ) {
     errors.push(
-      `geometrías ${shapes.stats.routes} < 80% de la generación anterior (${prevShapesCount}): ¿shapes.txt degradado?`,
+      `geometrías ${effectiveRoutes} < 80% de la generación anterior (${prevShapesCount}): ¿shapes.txt degradado?`,
     );
   }
   for (const [routeId, doc] of shapes.docs) {
@@ -1987,11 +2199,17 @@ export async function main(argv = process.argv) {
   }
 
   let prevShapesCount = null;
+  let prevFeedVersions = {};
   if (!opts.dryRun) {
     const metaRaw = await kvGet(cfg, token, KV_KEYS.META);
     if (metaRaw) {
       const meta = JSON.parse(metaRaw);
       prevShapesCount = typeof meta.shapes?.count === 'number' ? meta.shapes.count : null;
+      // versiones del feed de la run anterior: fechan los docs retenidos (de qué
+      // publicación son los horarios que se conservan)
+      prevFeedVersions = Object.fromEntries(
+        FEEDS.map((f) => [f.network, meta.versions?.[f.network]?.feedVersions?.[0] ?? null]),
+      );
       if (!opts.force) {
         const unchanged = FEEDS.every(
           (f) => meta.versions?.[f.network]?.itemModified === itemMetas[f.network].modified,
@@ -2062,12 +2280,71 @@ export async function main(argv = process.argv) {
     );
   }
 
+  // Retención: rutas declaradas en routes.txt sin filas en trips.txt (la señal de la
+  // regresión del feed — p. ej. v20261205 de ArcGIS) → leer sus docs previos de KV ANTES
+  // de construir, para que buildArtifacts+applyRetention los conserve si siguen sin trips
+  const retentionCandidates = new Set();
+  for (const feed of feeds) {
+    const declared = new Set(parseGtfsTable(feed.files['routes.txt']).map((r) => r.route_id));
+    const withTrips = new Set(parseGtfsTable(feed.files['trips.txt']).map((r) => r.route_id));
+    for (const routeId of declared) {
+      if (!withTrips.has(routeId)) retentionCandidates.add(routeId);
+    }
+  }
+  const prevDocs = new Map();
+  let prevStops = [];
+  if (retentionCandidates.size > 0) {
+    console.log(
+      `Retención: ${retentionCandidates.size} ruta(s) declaradas sin trips en el feed (${[...retentionCandidates].slice(0, 12).join(', ')}${retentionCandidates.size > 12 ? '…' : ''})`,
+    );
+    if (token) {
+      for (const routeId of retentionCandidates) {
+        const raw = await kvGet(cfg, token, `${KV_KEYS.LINE_PREFIX}${routeId}`);
+        if (!raw) continue;
+        try {
+          const doc = JSON.parse(raw);
+          if (doc?.routeId === routeId) prevDocs.set(routeId, doc);
+        } catch {
+          // doc ilegible: se tratará como ausente
+        }
+      }
+      if (prevDocs.size > 0) {
+        const stopsRaw = await kvGet(cfg, token, KV_KEYS.STOPS_ALL);
+        if (stopsRaw) {
+          try {
+            const parsed = JSON.parse(stopsRaw);
+            if (Array.isArray(parsed)) prevStops = parsed;
+          } catch {
+            // stops previos ilegibles: sin reinyección de paradas
+          }
+        }
+      }
+      console.log(
+        `Docs previos recuperados de KV: ${prevDocs.size} de ${retentionCandidates.size}`,
+      );
+    } else {
+      console.warn('Sin token: retención sin docs previos (rutas sin trips → catálogo).');
+    }
+  }
+
   console.log('Construyendo artefactos (stops/lines/horarios por línea)...');
   const artifacts = buildArtifacts(feeds, munisByStopCode, {
     catalogNetworks: new Set(staleNetworks),
   });
+  applyRetention(artifacts, {
+    docs: prevDocs,
+    stops: prevStops,
+    feedVersionByNetwork: prevFeedVersions,
+  });
   const c = artifacts.counts;
   if (cercaniasGrouping) c.cercaniasGrouping = cercaniasGrouping;
+  if (c.retention && (c.retention.carried.length > 0 || c.retention.noSchedule.length > 0)) {
+    const carried = c.retention.carried;
+    const list = (arr) => arr.slice(0, 12).join(', ') + (arr.length > 12 ? '…' : '');
+    console.log(
+      `Retención aplicada: ${carried.length} línea(s) conservan su horario anterior${carried.length > 0 ? ` (${list(carried)})` : ''}; ${c.retention.noSchedule.length} sin datos previos → catálogo${c.retention.noSchedule.length > 0 ? ` (${list(c.retention.noSchedule)})` : ''}`,
+    );
+  }
   const routesSummary = Object.entries(c.routes)
     .map(([net, n]) => `${n} ${net}`)
     .join(' + ');
@@ -2102,6 +2379,20 @@ export async function main(argv = process.argv) {
     ? { docs: new Map(), stats: { routes: 0, skipped: true } }
     : buildShapes(feeds, artifacts.lineDocs, artifacts.shapeSelection);
   const s = shapes.stats;
+
+  // Geometrías de líneas retenidas: no se regeneran (el feed no trae sus trips) pero NO se
+  // purgan — el objeto R2 de la última generación sigue sirviendo el recorrido. Se listan
+  // las claves ANTES de la validación para que el suelo relativo cuente el bucket real
+  const retainedRouteIds = new Set(c.retention?.carried ?? []);
+  const routeIdOfShapeKey = (key) => key.slice(SHAPES.OBJECT_PREFIX.length, -'.json'.length);
+  let existingShapeKeys = [];
+  let protectedShapeKeys = new Set();
+  if (!opts.skipShapes && feedsHaveShapesFile && token) {
+    existingShapeKeys = await r2ListKeys(cfg, token, SHAPES.OBJECT_PREFIX);
+    protectedShapeKeys = new Set(
+      existingShapeKeys.filter((k) => retainedRouteIds.has(routeIdOfShapeKey(k))),
+    );
+  }
   if (opts.skipShapes) {
     console.log('Shapes: omitidos (--skip-shapes).');
   } else if (!feedsHaveShapesFile) {
@@ -2117,7 +2408,12 @@ export async function main(argv = process.argv) {
 
   const errors = [
     ...validateArtifacts(artifacts),
-    ...validateShapes(feedsHaveShapesFile && !opts.skipShapes, shapes, prevShapesCount),
+    ...validateShapes(
+      feedsHaveShapesFile && !opts.skipShapes,
+      shapes,
+      prevShapesCount,
+      protectedShapeKeys.size,
+    ),
   ];
   if (errors.length > 0) {
     console.error('Validación FALLADA (no se escribe nada):');
@@ -2192,18 +2488,22 @@ export async function main(argv = process.argv) {
       const sizes = await Promise.all(part.map(([key, value]) => r2Put(cfg, token, key, value)));
       shapeBytes += sizes.reduce((a, b) => a + b, 0);
     }
-    const existingShapeKeys = await r2ListKeys(cfg, token, SHAPES.OBJECT_PREFIX);
+    const existingShapeKeysNow =
+      existingShapeKeys.length > 0
+        ? existingShapeKeys
+        : await r2ListKeys(cfg, token, SHAPES.OBJECT_PREFIX);
     const wantedShapeKeys = new Set(shapeEntries.map(([key]) => key));
-    const staleShapes = existingShapeKeys.filter(
-      (k) => k.startsWith(SHAPES.OBJECT_PREFIX) && !wantedShapeKeys.has(k),
+    const staleShapes = existingShapeKeysNow.filter(
+      (k) =>
+        k.startsWith(SHAPES.OBJECT_PREFIX) && !wantedShapeKeys.has(k) && !protectedShapeKeys.has(k),
     );
     for (const key of staleShapes) await r2Delete(cfg, token, key);
     console.log(
-      `Escritas ${shapeEntries.length} geometrías (${mb(shapeBytes)}); purgadas ${staleShapes.length} obsoletas de R2.`,
+      `Escritas ${shapeEntries.length} geometrías (${mb(shapeBytes)}); conservadas ${protectedShapeKeys.size} de líneas retenidas; purgadas ${staleShapes.length} obsoletas de R2.`,
     );
     shapesMeta = {
       bucket: cfg.r2Bucket,
-      count: shapeEntries.length,
+      count: shapeEntries.length + protectedShapeKeys.size,
       totalBytes: shapeBytes,
       maxBytes: s.maxBytes ?? 0,
       maxRouteId: s.maxRouteId,

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import zlib from 'node:zlib';
 import {
+  applyRetention,
   buildArtifacts,
   buildShapes,
   cleanCercaniasLineName,
@@ -1433,5 +1434,193 @@ describe('validateShapes', () => {
 
   it('no falla si el feed no trae shapes.txt', () => {
     expect(validateShapes(false, { docs: new Map(), stats: { routes: 0 } })).toHaveLength(0);
+  });
+
+  it('el suelo relativo cuenta las geometrías de líneas retenidas (no reescritas)', () => {
+    // 100 escritas + 30 retenidas = 130 >= 80% de 150 → pasa; sin retención fallaría
+    const shapes = { docs: new Map(), stats: { routes: 100 } };
+    expect(validateShapes(true, shapes, 150, 30)).toHaveLength(0);
+    expect(validateShapes(true, shapes, 150, 0)).toHaveLength(1);
+  });
+});
+
+// Retención de líneas: una ruta declarada sin trips en el feed no desaparece (regresión
+// real del canal ArcGIS v20261205: 223/224/224A/226/227/229... declaradas sin viajes)
+describe('applyRetention (persistencia de líneas sin trips)', () => {
+  // FEED_A + ruta 8__2___ declarada con parada propia (00003) pero SIN filas en trips.txt
+  const FEED_GAP = {
+    network: 'interurban',
+    files: {
+      ...FEED_A.files,
+      'routes.txt': gtfs(
+        'route_id,agency_id,route_short_name,route_long_name,route_desc,route_type,route_url\n' +
+          '8__1___,CRTM,1,ALFA-BETA,,3,https://crtm.es/a\n' +
+          '8__2___,CRTM,2,ALFA-GAMMA,,3,https://crtm.es/2',
+      ),
+      'trips.txt': gtfs(
+        'route_id,service_id,trip_id,trip_headsign,trip_short_name,direction_id\n' +
+          '8__1___,S1,T1,BETA,,0\n' +
+          '8__1___,S1,T2,ALFA,,1',
+      ),
+    },
+  };
+
+  function buildGapFixture() {
+    const munis = new Map([
+      ['00001', 'Alcobendas'],
+      ['00002', 'Alcobendas'],
+      ['00003', 'Alcobendas'],
+    ]);
+    return buildArtifacts([FEED_GAP], munis);
+  }
+
+  // doc previo de la 8__2___ tal como lo escribió una publicación con datos
+  const prevDoc = {
+    routeId: '8__2___',
+    label: '2',
+    name: 'ALFA-GAMMA (nombre previo)',
+    network: 'interurban',
+    municipality: 'Alcobendas',
+    url: 'https://crtm.es/2-previa',
+    directions: [{ id: 0, headsign: 'GAMMA', stops: ['00001', '00003'] }],
+    services: [
+      { id: 'S2', days: [1, 1, 1, 1, 1, 0, 0], from: '20260101', to: '20271231', exceptions: {} },
+    ],
+    trips: [{ dir: 0, svc: 0, headsign: 'GAMMA', dep: 21600, stops: ['00001@0', '00003@600'] }],
+  };
+  const prevStops = [
+    {
+      code: '00003',
+      name: 'SIN_SERVICIO',
+      address: 'Calle Gamma 3',
+      lat: 40.3,
+      lon: -3.3,
+      zone: null,
+      municipality: 'Alcobendas',
+      lines: ['2', '99'], // '99' = label extinto en el universo actual
+    },
+  ];
+
+  it('buildArtifacts expone las rutas declaradas sin datos y no borra la declaración', () => {
+    const art = buildGapFixture();
+    expect(art.routesWithoutData.has('8__2___')).toBe(true);
+    expect(art.lineDocs.has('8__2___')).toBe(false);
+    // la parada exclusiva de la ruta sin trips cae del artefacto (sin retención)
+    expect(art.stops.some((s) => s.code === '00003')).toBe(false);
+    expect(art.lines.map((l) => l.routeId)).toEqual(['8__1___']);
+    // counts.routes sigue contando las declaradas (354 en producción)
+    expect(art.counts.routes.interurban).toBe(2);
+  });
+
+  it('doc previo → se conserva íntegro marcado retained + chips + paradas reinyectadas', () => {
+    const art = buildGapFixture();
+    applyRetention(art, {
+      docs: new Map([[prevDoc.routeId, prevDoc]]),
+      stops: prevStops,
+      feedVersionByNetwork: { interurban: '20261117' },
+    });
+
+    const doc = art.lineDocs.get('8__2___');
+    expect(doc).toBeDefined();
+    // identidad declarada AHORA + horarios/municipio del doc previo
+    expect(doc.name).toBe('ALFA-GAMMA');
+    expect(doc.url).toBe('https://crtm.es/2');
+    expect(doc.municipality).toBe('Alcobendas');
+    expect(doc.trips).toEqual(prevDoc.trips);
+    expect(doc.services).toEqual(prevDoc.services);
+    expect(doc.retained).toEqual({ since: expect.any(String), feedVersion: '20261117' });
+
+    // chips: la línea existe
+    const chip = art.lines.find((l) => l.routeId === '8__2___');
+    expect(chip).toBeDefined();
+    expect(chip.municipality).toBe('Alcobendas');
+    expect(chip.noSchedule).toBeUndefined();
+
+    // parada exclusiva reinyectada (label extinto '99' filtrado) y label añadido a la común
+    const gamma = art.stops.find((s) => s.code === '00003');
+    expect(gamma).toBeDefined();
+    expect(gamma.lines).toEqual(['2']);
+    expect(gamma.municipality).toBe('Alcobendas');
+    expect(art.stops.find((s) => s.code === '00001').lines).toEqual(['1', '2']);
+
+    expect(art.counts.retention).toEqual({ carried: ['8__2___'], noSchedule: [] });
+    expect(art.counts.lineDocs.interurban).toBe(2);
+    expect(art.counts.stopsKept).toBe(3);
+  });
+
+  it('doc previo ya retenido conserva su since original (cadena entre runs)', () => {
+    const art = buildGapFixture();
+    const prev = { ...prevDoc, retained: { since: '2026-11-01', feedVersion: '20261027' } };
+    applyRetention(
+      art,
+      { docs: new Map([[prev.routeId, prev]]), stops: prevStops },
+      { now: Date.parse('2026-12-14') },
+    );
+    expect(art.lineDocs.get('8__2___').retained).toEqual({
+      since: '2026-11-01',
+      feedVersion: '20261027',
+    });
+  });
+
+  it('retención caducada (> RETENTION_MAX días) → catálogo no-trips', () => {
+    const art = buildGapFixture();
+    const prev = {
+      ...prevDoc,
+      retained: { since: '2026-09-01' }, // > 60 días antes del now simulado
+    };
+    applyRetention(
+      art,
+      { docs: new Map([[prev.routeId, prev]]), stops: prevStops },
+      { now: Date.parse('2026-12-14') },
+    );
+    const doc = art.lineDocs.get('8__2___');
+    expect(doc.retained).toBeUndefined();
+    expect(doc.noSchedule.reason).toBe('no-trips');
+    expect(doc.directions).toEqual([]);
+    expect(art.lines.find((l) => l.routeId === '8__2___').noSchedule).toBe(true);
+    expect(art.counts.retention.carried).toEqual([]);
+    expect(art.counts.retention.noSchedule).toEqual(['8__2___']);
+  });
+
+  it('sin doc previo → catálogo no-trips: la línea NUNCA desaparece de chips', () => {
+    const art = buildGapFixture();
+    applyRetention(art, {});
+    const doc = art.lineDocs.get('8__2___');
+    expect(doc.noSchedule).toEqual({
+      reason: 'no-trips',
+      calendarEnd: null,
+      feedVersions: ['20260101'],
+    });
+    expect(doc.services).toBeUndefined();
+    expect(doc.trips).toBeUndefined();
+    expect(art.lines.find((l) => l.routeId === '8__2___').noSchedule).toBe(true);
+    // sin datos previos no hay paradas que reinyectar
+    expect(art.stops.some((s) => s.code === '00003')).toBe(false);
+  });
+
+  it('doc previo en catálogo (noSchedule) no se retiene → catálogo no-trips', () => {
+    const art = buildGapFixture();
+    const prev = {
+      ...prevDoc,
+      services: undefined,
+      trips: undefined,
+      noSchedule: { calendarEnd: '20260101', feedVersions: [] },
+    };
+    applyRetention(art, { docs: new Map([[prev.routeId, prev]]), stops: prevStops });
+    expect(art.lineDocs.get('8__2___').noSchedule.reason).toBe('no-trips');
+  });
+
+  it('rutas de feeds en catálogo no computan para la retención', () => {
+    const art = buildGapFixture();
+    art.catalogNetworks = new Set(['interurban']); // todo el feed en catálogo
+    applyRetention(art, { docs: new Map([[prevDoc.routeId, prevDoc]]), stops: prevStops });
+    expect(art.lineDocs.has('8__2___')).toBe(false);
+    expect(art.counts.retention).toBeUndefined();
+  });
+
+  it('sin candidatas la llamada es no-op (counts sin retention)', () => {
+    const art = buildFixture();
+    applyRetention(art, { docs: new Map(), stops: [] });
+    expect(art.counts.retention).toBeUndefined();
   });
 });

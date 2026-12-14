@@ -9,6 +9,8 @@ import {
   crtmStopsFixture,
   crtmLinesAllFixture,
   crtmScheduleDocsFixture,
+  crtmRetainedDocFixture,
+  crtmNoTripsDocFixture,
   crtmTimetableDocFixture,
   crtmMetaFixture,
   crtmRouteDocFixture,
@@ -316,6 +318,121 @@ describe('GET /crtm/lines', () => {
     const res = await app.request('/crtm/lines', {}, mockEnv());
 
     expect(res.status).toBe(503);
+  });
+});
+
+// Retención de líneas (applyRetention del pipeline): docs con retained (horarios de la
+// última publicación con datos) y catálogo no-trips (rutas declaradas sin viajes)
+function envRetained() {
+  const kv = mockKV();
+  const stops = crtmStopsFixture();
+  const hub = stops.find((s) => s.code === '09568');
+  hub!.lines = ['421', '223'];
+  kv.set(CRTM_CONFIG.CACHE_KEYS.STOPS_ALL, JSON.stringify(stops));
+  const linesAll = crtmLinesAllFixture();
+  linesAll.count += 2;
+  linesAll.lines.push(
+    {
+      label: '223',
+      routeId: '8__223___',
+      name: 'Madrid (Av. América) - Alcalá de Henares',
+      network: 'interurban',
+      municipality: 'Alcalá de Henares',
+      url: 'https://www.crtm.es/8__223___',
+    },
+    {
+      label: '720',
+      routeId: '8__720___',
+      name: 'Madrid (Moncloa) - Guadarrama',
+      network: 'interurban',
+      municipality: 'Guadarrama',
+      url: null,
+      noSchedule: true,
+    },
+  );
+  kv.set(CRTM_CONFIG.CACHE_KEYS.LINES_ALL, JSON.stringify(linesAll));
+  for (const doc of [
+    ...crtmScheduleDocsFixture(),
+    crtmRetainedDocFixture(),
+    crtmNoTripsDocFixture(),
+  ]) {
+    kv.set(`${CRTM_CONFIG.CACHE_KEYS.LINE_PREFIX}${doc.routeId}`, JSON.stringify(doc));
+  }
+  kv.set(CRTM_CONFIG.CACHE_KEYS.META, JSON.stringify(crtmMetaFixture()));
+  return mockEnv(kv);
+}
+
+describe('GET /crtm/* con líneas retenidas y catálogo no-trips', () => {
+  beforeEach(() => {
+    vi.setSystemTime(new Date(CRTM_TEST_NOW));
+  });
+
+  it('schedule: salidas del doc retenido stale + data.retained con la procedencia', async () => {
+    const res = await app.request('/crtm/stops/schedule/09568?window=120', {}, envRetained());
+
+    expect(res.status).toBe(200);
+    const body = await jsonBody(res);
+    const ret = body.data.departures.filter((d: { routeId: string }) => d.routeId === '8__223___');
+    expect(ret).toHaveLength(1);
+    expect(ret[0].stale).toBe(true);
+    expect(ret[0].time).toBe('10:45');
+    // los docs normales no marcan stale
+    const normal = body.data.departures.filter(
+      (d: { routeId: string }) => d.routeId !== '8__223___',
+    );
+    expect(normal.length).toBeGreaterThan(0);
+    expect(normal.every((d: { stale?: boolean }) => d.stale === undefined)).toBe(true);
+
+    expect(body.data.retained).toEqual([
+      { label: '223', routeId: '8__223___', since: '2026-11-24', feedVersion: '20261117' },
+    ]);
+    expect(body.message).toContain('retenido');
+    expect(body.data.calendarFallback).toBe(true); // las stale del retenido activan el flag
+  });
+
+  it('timetable: doc retenido marca retained y el mensaje distingue la procedencia', async () => {
+    const res = await app.request('/crtm/lines/timetable/8__223___', {}, envRetained());
+
+    expect(res.status).toBe(200);
+    const body = await jsonBody(res);
+    expect(body.data.lines).toHaveLength(1);
+    expect(body.data.lines[0].retained).toEqual({ since: '2026-11-24', feedVersion: '20261117' });
+    expect(body.data.lines[0].directions).toHaveLength(2);
+    expect(body.message).toContain('última publicación del feed');
+  });
+
+  it('timetable: catálogo no-trips distinguible del catálogo por calendario caducado', async () => {
+    const res = await app.request('/crtm/lines/timetable/8__720___', {}, envRetained());
+
+    expect(res.status).toBe(200);
+    const body = await jsonBody(res);
+    expect(body.data.lines[0].noSchedule.reason).toBe('no-trips');
+    expect(body.data.lines[0].directions).toEqual([]);
+    expect(body.message).toContain('no publica sus horarios');
+  });
+
+  it('detail: doc retenido expone retained y funciona con normalidad', async () => {
+    const res = await app.request('/crtm/lines/detail/8__223___', {}, envRetained());
+
+    expect(res.status).toBe(200);
+    const body = await jsonBody(res);
+    expect(body.data.lines).toHaveLength(1);
+    expect(body.data.lines[0].retained).toEqual({ since: '2026-11-24', feedVersion: '20261117' });
+    expect(body.data.lines[0].tripCount).toBe(1);
+    expect(body.data.lines[0].directions[0].stops).toHaveLength(2);
+  });
+
+  it('detail: catálogo no-trips con directions vacías y noSchedule.reason', async () => {
+    const res = await app.request('/crtm/lines/detail/8__720___', {}, envRetained());
+
+    expect(res.status).toBe(200);
+    const body = await jsonBody(res);
+    expect(body.data.lines[0].noSchedule).toEqual({
+      reason: 'no-trips',
+      calendarEnd: null,
+      feedVersions: ['20261117'],
+    });
+    expect(body.data.lines[0].directions).toEqual([]);
   });
 });
 

@@ -394,7 +394,9 @@ function collectStopDepartures(
               dayOffset: mode.kind === 'window' ? dayDiff(mode.todayKey, effDay) : 0,
               time: formatHM(effSecs),
               ...(trip.tid ? { tripId: trip.tid } : {}),
-              ...(hasActiveService ? {} : { stale: true as const }),
+              // stale = fallback de calendario caducado O doc retenido (horarios de la
+              // última publicación con datos: el feed actual no publica trips de la línea)
+              ...(hasActiveService && !doc.retained ? {} : { stale: true as const }),
             });
           }
         }

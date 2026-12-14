@@ -248,6 +248,64 @@ export function crtmScheduleDocsFixture(nowMs = CRTM_TEST_NOW): CRTMLineDoc[] {
 }
 
 /**
+ * Doc de línea RETENIDO (applyRetention del pipeline): la 223 está declarada en el feed
+ * actual pero sin trips — sus horarios viajan de la última publicación con datos (retained)
+ * y el read side los sirve como stale. Sirve la parada 09568 con salida a los +30 min.
+ */
+export function crtmRetainedDocFixture(nowMs = CRTM_TEST_NOW): CRTMLineDoc {
+  const wc = madridWallClock(nowMs);
+  const secs = wc.secsOfDay;
+  const today = wc.dateKey;
+  const svcAllDays: CRTMService = {
+    id: 'LAB-RET',
+    days: [1, 1, 1, 1, 1, 1, 1],
+    from: shiftDateKey(today, -7),
+    to: shiftDateKey(today, 7),
+    exceptions: {},
+  };
+  return {
+    routeId: '8__223___',
+    label: '223',
+    name: 'Madrid (Av. América) - Alcalá de Henares',
+    network: 'interurban',
+    municipality: 'Alcalá de Henares',
+    url: 'https://www.crtm.es/8__223___',
+    directions: [
+      { id: 0, headsign: 'Alcalá de Henares', stops: ['09568', '09999'] },
+      { id: 1, headsign: 'Madrid (Av. América)', stops: ['09999', '09568'] },
+    ],
+    services: [svcAllDays],
+    trips: [
+      {
+        dir: 0,
+        svc: 0,
+        headsign: 'Alcalá de Henares',
+        dep: secs + 1800,
+        stops: ['09568@0', '09999@900'],
+      },
+    ],
+    retained: { since: '2026-11-24', feedVersion: '20261117' },
+  };
+}
+
+/**
+ * Doc de línea en catálogo por rutas sin trips (applyRetention sin datos previos):
+ * declarada en el feed actual sin viajes ni horarios conocidos — visible sin schedule
+ */
+export function crtmNoTripsDocFixture(): CRTMLineDoc {
+  return {
+    routeId: '8__720___',
+    label: '720',
+    name: 'Madrid (Moncloa) - Guadarrama',
+    network: 'interurban',
+    municipality: 'Guadarrama',
+    url: null,
+    directions: [],
+    noSchedule: { reason: 'no-trips', calendarEnd: null, feedVersions: ['20261117'] },
+  };
+}
+
+/**
  * Doc estático para /crtm/lines/timetable: dos direcciones con dos patrones de servicio
  * (laborables y finde) y una salida a las 24:15 (madrugada GTFS)
  */
