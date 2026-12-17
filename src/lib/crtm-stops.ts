@@ -35,6 +35,8 @@ export interface NoScheduleSummary {
   networks: string[];
   calendarEnd: string | null;
   feedVersions: string[];
+  /** true = alguna red sin horarios porque su FUENTE cayó (retención feed-unavailable), no por caducidad */
+  feedUnavailable: boolean;
 }
 
 /**
@@ -63,12 +65,17 @@ export function noScheduleSummary(
       return end !== null && (acc === null || end > acc) ? end : acc;
     }, null),
     feedVersions: [...new Set(noScheduleDocs.flatMap((d) => d.noSchedule?.feedVersions ?? []))],
+    feedUnavailable: noScheduleDocs.some((d) => d.noSchedule?.reason === 'feed-unavailable'),
   };
 }
 
 /**
- * Mensaje de feed caducado de las respuestas con noScheduleData (schedule + arrivals)
+ * Mensaje de feed caducado/no disponible de las respuestas con noScheduleData
+ * (schedule + arrivals)
  */
 export function noScheduleMessage(summary: NoScheduleSummary): string {
+  if (summary.feedUnavailable) {
+    return 'Sin horarios disponibles: el feed GTFS de esta red no está accesible ahora mismo; se conservan las líneas y paradas de la última publicación';
+  }
   return `Sin horarios disponibles: el feed GTFS de esta red está caducado${summary.calendarEnd ? ` (calendario publicado hasta ${formatYmd(summary.calendarEnd)})` : ''}`;
 }

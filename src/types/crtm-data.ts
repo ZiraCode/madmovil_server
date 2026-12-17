@@ -75,7 +75,7 @@ export interface CRTMTrip {
 export interface CRTMNoSchedule {
   calendarEnd: string | null; // YYYYMMDD del último día de servicio publicado (null = sin fechas)
   feedVersions: string[];
-  reason?: 'no-trips'; // ruta declarada sin trips en el feed actual (retención sin datos previos)
+  reason?: 'no-trips' | 'feed-unavailable'; // 'no-trips': ruta declarada sin trips en el feed actual (retención sin datos previos); 'feed-unavailable': la fuente de toda la red cayó sin doc previo (retención a nivel de feed)
 }
 
 // Frecuencias INDICATIVAS de una red en catálogo (p. ej. metro con el feed M4 caducado):
