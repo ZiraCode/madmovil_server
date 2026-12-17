@@ -42,11 +42,17 @@ export const FEEDS = [
   {
     // Metro (M4): mismo patrón que ml (códigos 4_<n>, municipio NN). Usa frequencies.txt:
     // trips plantilla + bandas (se expanden en query time, no se materializan).
-    // El feed está stale (calendario caducado 2026-05-27): el gate de frescura lo toma en
+    // Fuente NAP dataset 933 desde 2026-12-17: el CRTM retiró el item de ArcGIS (HTTP 403
+    // GWM_0003 en metadata y /data, detectado por el cron del 17-12) y el NAP sirve el MISMO
+    // zip (fichero 1134, 1.503.773 B idénticos, verificado 2026-12-14; histórico sin
+    // publicaciones desde 2025-05-30). El itemId retirado se conserva documentado:
+    // 5c7f2951962540d69ffe8f640d94c246.
+    // El feed sigue stale (calendario caducado 2026-05-27): el gate de frescura lo toma en
     // modo catálogo (líneas/paradas/geometría SIN horarios) hasta que el CRTM lo repubblique
-    // — entonces el detector `modified` reescribe los docs completos solo.
+    // — entonces el detector por fechaActualizacion reescribe los docs completos solo.
     network: 'metro',
-    itemId: '5c7f2951962540d69ffe8f640d94c246',
+    source: 'nap',
+    datasetId: 933,
     zipName: 'metro.zip',
     altZipNames: ['google_transit_M4.zip', 'M4.zip'],
     namespaceStopIds: true,
