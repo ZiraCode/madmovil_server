@@ -661,6 +661,8 @@ crtm.get('/lines/timetable/:id', async (c) => {
     });
     const noScheduleOnly = docs.length > 0 && docs.every((d) => d.noSchedule);
     const noTripsOnly = noScheduleOnly && docs.some((d) => d.noSchedule?.reason === 'no-trips');
+    const feedUnavailableOnly =
+      noScheduleOnly && docs.some((d) => d.noSchedule?.reason === 'feed-unavailable');
     const retainedCount = docs.filter((d) => d.retained).length;
     const indicativeCount = docs.filter((d) => d.indicativeFreq).length;
 
@@ -670,9 +672,11 @@ crtm.get('/lines/timetable/:id', async (c) => {
         message: noScheduleOnly
           ? noTripsOnly
             ? 'Sin horarios oficiales para esta línea (el feed GTFS no publica sus horarios)'
-            : indicativeCount > 0
-              ? 'Sin horarios oficiales para esta línea (feed CRTM sin calendario vigente); se incluyen frecuencias aproximadas del último feed'
-              : 'Sin horarios oficiales para esta línea (feed CRTM sin calendario vigente)'
+            : feedUnavailableOnly
+              ? 'Sin horarios oficiales para esta línea (el feed GTFS de esta red no está accesible ahora mismo)'
+              : indicativeCount > 0
+                ? 'Sin horarios oficiales para esta línea (feed CRTM sin calendario vigente); se incluyen frecuencias aproximadas del último feed'
+                : 'Sin horarios oficiales para esta línea (feed CRTM sin calendario vigente)'
           : retainedCount > 0
             ? `Horarios de línea recuperados (${retainedCount} de la última publicación del feed)`
             : 'Horarios de línea recuperados correctamente',

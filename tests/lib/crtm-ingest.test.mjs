@@ -9,6 +9,7 @@ import {
   buildMetroSingleFares,
   buildMetroTIMap,
   buildShapes,
+  carryUnavailableFeed,
   cleanCercaniasLineName,
   cleanTripDest,
   compareLabels,
@@ -1778,6 +1779,283 @@ describe('applyRetention (persistencia de líneas sin trips)', () => {
     const alpha = art.stops.find((s) => s.code === '00001');
     expect(alpha.lines).toContain('2');
     expect(alpha.singleFares).toEqual(['interurban-single']);
+  });
+});
+
+describe('carryUnavailableFeed (retención a NIVEL DE feed: fuente caída no tumba la run)', () => {
+  // lines:all previo de la red metro — tal como lo escribió la última publicación sana
+  const metroLine = (label, routeId, name, extra = {}) => ({
+    label,
+    routeId,
+    name,
+    network: 'metro',
+    municipality: 'Madrid',
+    url: `https://crtm.es/${label}`,
+    ...extra,
+  });
+  const prevLinesAll = [
+    metroLine('1', '4__1___', 'METRO L1', { color: '2DBEF0' }),
+    metroLine('R', '4__R___', 'METRO RAMAL'),
+    metroLine('11', '4__11__', 'METRO L11 SIN DOC'),
+  ];
+  // doc previo de la L1 con horarios, tal como lo escribió una publicación con datos
+  const l1Doc = {
+    routeId: '4__1___',
+    label: '1',
+    name: 'METRO L1 (previo)',
+    network: 'metro',
+    municipality: 'Madrid',
+    url: 'https://crtm.es/1-previa',
+    directions: [{ id: 0, headsign: 'VALDECARROS', stops: ['4_1', '4_12'] }],
+    services: [
+      { id: 'S4', days: [1, 1, 1, 1, 1, 1, 1], from: '20260101', to: '20271231', exceptions: {} },
+    ],
+    trips: [{ dir: 0, svc: 0, headsign: 'VALDECARROS', dep: 21600, stops: ['4_1@0', '4_12@120'] }],
+  };
+  // doc previo del Ramal en MODO CATÁLOGO (red stale): se conserva verbatim, con su
+  // calendarEnd y sus frecuencias indicativas
+  const ramalDoc = {
+    routeId: '4__R___',
+    label: 'R',
+    name: 'METRO RAMAL (previo)',
+    network: 'metro',
+    municipality: 'Madrid',
+    url: null,
+    directions: [{ id: 0, headsign: 'PRINCIPE PIO', stops: ['4_1'] }],
+    noSchedule: { calendarEnd: '20260527', feedVersions: ['20250527'] },
+    indicativeFreq: {
+      feedVersions: ['20250527'],
+      directions: [
+        {
+          id: 0,
+          patterns: [
+            { days: [1, 1, 1, 1, 1, 1, 1], bands: [{ from: 21600, to: 75600, headway: 300 }] },
+          ],
+        },
+      ],
+    },
+  };
+  const prevMetroStops = [
+    {
+      code: '4_1',
+      name: 'PINAR DE CHAMARTIN',
+      address: null,
+      lat: 40.5,
+      lon: -3.7,
+      zone: 'A',
+      municipality: 'Madrid',
+      lines: ['1', 'R', '99'], // '99' = label extinto: filtrado en la reinyección
+      singleFares: ['metro-a-single'],
+    },
+    {
+      code: '4_12',
+      name: 'SOL',
+      address: null,
+      lat: 40.4,
+      lon: -3.7,
+      zone: 'A',
+      municipality: 'Madrid',
+      lines: ['1'],
+      singleFares: ['metro-a-single'],
+    },
+  ];
+
+  function buildBase() {
+    // run con el resto de redes sanas (solo el feed interurbano del fixture)
+    return buildArtifacts([FEED_A], new Map());
+  }
+
+  it('doc previo con horarios → conservado marcado retained + paradas reinyectadas', () => {
+    const art = buildBase();
+    const res = carryUnavailableFeed(art, 'metro', {
+      lines: prevLinesAll.slice(0, 1),
+      docs: new Map([[l1Doc.routeId, l1Doc]]),
+      stops: prevMetroStops,
+      feedVersionByNetwork: { metro: '20250527' },
+    });
+
+    const doc = art.lineDocs.get('4__1___');
+    expect(doc.retained).toEqual({ since: expect.any(String), feedVersion: '20250527' });
+    expect(doc.trips).toEqual(l1Doc.trips);
+    expect(doc.services).toEqual(l1Doc.services);
+    expect(doc.directions).toEqual(l1Doc.directions);
+    // identidad del lines:all previo (sin feed no hay declaración más fresca); url del doc
+    expect(doc.name).toBe('METRO L1');
+    expect(doc.url).toBe('https://crtm.es/1-previa');
+    expect(res.carried).toEqual(['4__1___']);
+
+    // chips: la línea existe con color/municipio del previo, sin noSchedule
+    const chip = art.lines.find((l) => l.routeId === '4__1___');
+    expect(chip.color).toBe('2DBEF0');
+    expect(chip.municipality).toBe('Madrid');
+    expect(chip.noSchedule).toBeUndefined();
+
+    // paradas de la red caída reinyectadas desde el stops:all previo (label extinto
+    // '99' filtrado) y singleFares de metro conservados (no hay producto por línea)
+    const pinar = art.stops.find((s) => s.code === '4_1');
+    expect(pinar.lines).toEqual(['1']);
+    expect(pinar.singleFares).toEqual(['metro-a-single']);
+    expect(art.stops.find((s) => s.code === '4_12').lines).toEqual(['1']);
+
+    expect(art.counts.retention).toEqual({ carried: ['4__1___'], noSchedule: [] });
+    expect(art.counts.lineDocs.metro).toBe(1);
+    // stopsKept cuenta las reinyectadas: 2 del feed A + 2 de la red caída
+    expect(art.counts.stopsKept).toBe(4);
+  });
+
+  it('doc previo de catálogo (red que ya estaba stale) → conservado VERBATIM con sus frecuencias indicativas', () => {
+    const art = buildBase();
+    const res = carryUnavailableFeed(art, 'metro', {
+      lines: prevLinesAll.slice(1, 2),
+      docs: new Map([[ramalDoc.routeId, ramalDoc]]),
+      stops: prevMetroStops,
+      feedVersionByNetwork: { metro: '20250527' },
+    });
+
+    // el doc viaja tal cual: sigue diciendo "feed caducado hasta X" (estado honesto)
+    const doc = art.lineDocs.get('4__R___');
+    expect(doc).toEqual(ramalDoc);
+    expect(doc.retained).toBeUndefined();
+
+    const chip = art.lines.find((l) => l.routeId === '4__R___');
+    expect(chip.noSchedule).toBe(true);
+    // catalogCarried → geometría R2 protegida de la purga (mismo trato que las retenidas)
+    expect(res.catalogCarried).toEqual(['4__R___']);
+    expect(art.counts.retention).toEqual({
+      carried: [],
+      noSchedule: [],
+      catalogCarried: ['4__R___'],
+    });
+
+    // paradas reinyectadas desde las direcciones del doc verbatim (bucket de singleFares
+    // intacto; '1' sigue válido — el label del interurbano del feed A vive en el
+    // universo — y '99' extinto filtrado)
+    const pinar = art.stops.find((s) => s.code === '4_1');
+    expect(pinar.lines).toEqual(['1', 'R']);
+    expect(pinar.singleFares).toEqual(['metro-a-single']);
+  });
+
+  it('sin doc previo → catálogo feed-unavailable: línea visible sin horarios ni paradas', () => {
+    const art = buildBase();
+    const res = carryUnavailableFeed(art, 'metro', {
+      lines: prevLinesAll.slice(2),
+      docs: new Map(),
+      stops: prevMetroStops,
+      feedVersionByNetwork: { metro: '20250527' },
+    });
+
+    const doc = art.lineDocs.get('4__11__');
+    expect(doc.noSchedule).toEqual({
+      reason: 'feed-unavailable',
+      calendarEnd: null,
+      feedVersions: ['20250527'],
+    });
+    expect(doc.directions).toEqual([]);
+    expect(art.lines.find((l) => l.routeId === '4__11__').noSchedule).toBe(true);
+    expect(res.noSchedule).toEqual(['4__11__']);
+    // sin doc no hay secuencia de paradas que reinyectar
+    expect(art.stops.some((s) => s.code === '4_1')).toBe(false);
+  });
+
+  it('retención caducada (> RETENTION_MAX días caída) → degrada a catálogo feed-unavailable', () => {
+    const art = buildBase();
+    const prev = {
+      ...l1Doc,
+      retained: { since: '2026-09-01' }, // > 60 días antes del now simulado
+    };
+    carryUnavailableFeed(
+      art,
+      'metro',
+      {
+        lines: prevLinesAll.slice(0, 1),
+        docs: new Map([[prev.routeId, prev]]),
+        stops: prevMetroStops,
+        feedVersionByNetwork: { metro: '20250527' },
+      },
+      { now: Date.parse('2026-12-14') },
+    );
+    const doc = art.lineDocs.get('4__1___');
+    expect(doc.retained).toBeUndefined();
+    expect(doc.noSchedule.reason).toBe('feed-unavailable');
+    expect(doc.directions).toEqual([]);
+  });
+
+  it('doc previo ya retenido conserva su since original (cadena entre runs de la caída)', () => {
+    const art = buildBase();
+    const prev = { ...l1Doc, retained: { since: '2026-11-01', feedVersion: '20250527' } };
+    carryUnavailableFeed(
+      art,
+      'metro',
+      {
+        lines: prevLinesAll.slice(0, 1),
+        docs: new Map([[prev.routeId, prev]]),
+        stops: prevMetroStops,
+        feedVersionByNetwork: { metro: '20250527' },
+      },
+      { now: Date.parse('2026-12-14') },
+    );
+    expect(art.lineDocs.get('4__1___').retained).toEqual({
+      since: '2026-11-01',
+      feedVersion: '20250527',
+    });
+  });
+
+  it('fusiona con la retención por ruta ya aplicada (counts.retention aditivo)', () => {
+    const art = buildBase();
+    // una ruta interurbana "declarada sin trips" retener por la vía clásica: se siembra
+    // en routesWithoutData con su doc previo (misma situación que la 223 real)
+    art.routesWithoutData.set('8__2___', {
+      routeId: '8__2___',
+      label: '2',
+      name: 'ALFA-GAMMA',
+      network: 'interurban',
+      municipality: null,
+      url: null,
+    });
+    const prevInterDoc = {
+      routeId: '8__2___',
+      label: '2',
+      name: 'ALFA-GAMMA (previo)',
+      network: 'interurban',
+      municipality: 'Alcobendas',
+      url: null,
+      directions: [{ id: 0, headsign: 'GAMMA', stops: ['00001'] }],
+      services: [
+        { id: 'S2', days: [1, 1, 1, 1, 1, 0, 0], from: '20260101', to: '20271231', exceptions: {} },
+      ],
+      trips: [{ dir: 0, svc: 0, headsign: 'GAMMA', dep: 21600, stops: ['00001@0'] }],
+    };
+    applyRetention(art, {
+      docs: new Map([[prevInterDoc.routeId, prevInterDoc]]),
+      stops: [],
+      feedVersionByNetwork: { interurban: '20261117' },
+    });
+    const res = carryUnavailableFeed(art, 'metro', {
+      lines: prevLinesAll.slice(0, 1),
+      docs: new Map([[l1Doc.routeId, l1Doc]]),
+      stops: prevMetroStops,
+      feedVersionByNetwork: { interurban: '20261117', metro: '20250527' },
+    });
+
+    expect(art.counts.retention.carried).toEqual(['8__2___', '4__1___']);
+    expect(art.counts.retention.noSchedule).toEqual([]);
+    expect(res.carried).toEqual(['4__1___']);
+    // las dos redes conviven en lineDocs y stopsKept cuenta todas las reinyecciones
+    expect(art.counts.lineDocs.interurban).toBe(2);
+    expect(art.counts.lineDocs.metro).toBe(1);
+    expect(art.counts.stopsKept).toBe(4);
+  });
+
+  it('red sin líneas previas (primera carga) → no-op con retention vacía', () => {
+    const art = buildBase();
+    carryUnavailableFeed(art, 'metro', {
+      lines: [],
+      docs: new Map(),
+      stops: [],
+      feedVersionByNetwork: {},
+    });
+    expect(art.counts.retention).toEqual({ carried: [], noSchedule: [] });
+    expect(art.counts.lineDocs.metro).toBeUndefined();
   });
 });
 

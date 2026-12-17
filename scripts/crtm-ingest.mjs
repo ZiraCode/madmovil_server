@@ -1733,6 +1733,23 @@ export function buildArtifacts(feeds, munisByStopCode, options = {}) {
  * candidatas); previous.feedVersionByNetwork permite fechar el doc retenido con la
  * versión del feed que lo escribió (meta de la run anterior).
  */
+// Días entre fechas YYYY-MM-DD (ventana de retención; compartida por applyRetention y
+// carryUnavailableFeed)
+const daysBetweenYmd = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86_400_000);
+
+// Códigos de parada de un doc previo: viajan en trips ('code@offset') y en las
+// direcciones (secuencia canónica por dirección)
+function docStopCodes(prev) {
+  const codes = new Set();
+  for (const trip of prev.trips ?? []) {
+    for (const entry of trip.stops ?? []) codes.add(String(entry).split('@')[0]);
+  }
+  for (const dir of prev.directions ?? []) {
+    for (const code of dir.stops ?? []) codes.add(code);
+  }
+  return codes;
+}
+
 export function applyRetention(artifacts, previous, options = {}) {
   const {
     docs: prevDocs = new Map(),
@@ -1746,7 +1763,6 @@ export function applyRetention(artifacts, previous, options = {}) {
   if (gap.length === 0) return artifacts;
 
   const todayIso = new Date(now).toISOString().slice(0, 10);
-  const daysBetweenYmd = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86_400_000);
   const prevStopByCode = new Map(prevStops.map((s) => [s.code, s]));
   const carried = [];
   const noScheduleRoutes = [];
@@ -1802,15 +1818,7 @@ export function applyRetention(artifacts, previous, options = {}) {
       });
       carried.push(route.routeId);
 
-      // paradas del doc previo: sus códigos (viajan en trips 'code@offset' y directions)
-      const codes = new Set();
-      for (const trip of prev.trips) {
-        for (const entry of trip.stops ?? []) codes.add(String(entry).split('@')[0]);
-      }
-      for (const dir of prev.directions ?? []) {
-        for (const code of dir.stops ?? []) codes.add(code);
-      }
-      carriedCodesByRoute.set(route.routeId, { route, codes, prev });
+      carriedCodesByRoute.set(route.routeId, { route, codes: docStopCodes(prev), prev });
     } else {
       // sin datos previos (o retención caducada): catálogo — la línea EXISTE sin horarios
       artifacts.lineDocs.set(route.routeId, {
@@ -1844,8 +1852,18 @@ export function applyRetention(artifacts, previous, options = {}) {
     }
   }
 
-  // Segunda pasada: fusión de paradas con el universo final de labels (los de las líneas
-  // actuales + retenidas; un label de una línea extinta de la parada previa no viaja)
+  injectRetainedStops(artifacts, carriedCodesByRoute, prevStopByCode);
+  recountInjectedArtifacts(artifacts);
+  artifacts.counts.retention = { carried, noSchedule: noScheduleRoutes };
+  return artifacts;
+}
+
+// Segunda pasada de la retención: fusión de paradas con el universo final de labels (los
+// de las líneas actuales + retenidas; un label de una línea extinta de la parada previa
+// no viaja) + billete por red de la línea retenida. Idempotente: la comparten
+// applyRetention y carryUnavailableFeed (cada red caída re-pasa sobre el universo ya
+// crecido y las reinyecciones convergen)
+function injectRetainedStops(artifacts, carriedCodesByRoute, prevStopByCode) {
   const validLabels = new Set(artifacts.lines.map((l) => l.label));
   const stopByCode = new Map(artifacts.stops.map((s) => [s.code, s]));
   for (const { route, codes } of carriedCodesByRoute.values()) {
@@ -1895,8 +1913,11 @@ export function applyRetention(artifacts, previous, options = {}) {
       }
     }
   }
+}
 
-  // orden y counts coherentes tras la inyección
+// Orden y counts coherentes tras las inyecciones de retención (c.retention la asigna
+// cada caller con sus propias listas)
+function recountInjectedArtifacts(artifacts) {
   artifacts.lines.sort(
     (a, b) => a.network.localeCompare(b.network) || compareLabels(a.label, b.label),
   );
@@ -1910,8 +1931,125 @@ export function applyRetention(artifacts, previous, options = {}) {
   c.muniResolved = muniResolved;
   c.muniCoverage = artifacts.stops.length > 0 ? muniResolved / artifacts.stops.length : 0;
   c.lineDocs = lineDocsCounts;
-  c.retention = { carried, noSchedule: noScheduleRoutes };
-  return artifacts;
+}
+
+/**
+ * Retención a NIVEL DE FEED (2026-12-17): la fuente de una red cae del todo (item de
+ * ArcGIS retirado con 403, dataset del NAP muerto, red) → la run NO se tumba: se
+ * conservan las líneas/paradas/geometría de esa red de la ÚLTIMA publicación y el resto
+ * de redes se refresca con normalidad. El universo de la red se toma del lines:all
+ * previo de KV (sin feed no hay routes.txt que declararlo). Tres casos por línea:
+ *  - doc previo con horarios → conservado íntegro marcado `retained` (el worker sirve
+ *    sus salidas stale con data.retained, igual que la retención por ruta) durante
+ *    RETENTION_MAX_DAYS desde la primera run que lo observó caído; después degrada a
+ *    catálogo 'feed-unavailable' (nunca horarios eternos de un feed muerto)
+ *  - doc previo de catálogo (red que ya estaba stale) → conservado VERBATIM: sigue
+ *    diciendo "feed caducado hasta X" con sus frecuencias indicativas y direcciones,
+ *    que sigue siendo el estado honesto aunque la fuente además haya caído
+ *  - sin doc previo → entrada de catálogo `noSchedule.reason:'feed-unavailable'`
+ *    (línea visible sin horarios; sin doc no hay secuencia de paradas que reinyectar)
+ * Los routeIds conservados viajan en counts.retention (carried / catalogCarried /
+ * noSchedule) → sus geometrías R2 quedan protegidas de la purga como las retenidas.
+ */
+export function carryUnavailableFeed(artifacts, network, previous, options = {}) {
+  const {
+    lines: prevLines = [],
+    docs: prevDocs = new Map(),
+    stops: prevStops = [],
+    feedVersionByNetwork = {},
+  } = previous ?? {};
+  const now = options.now ?? Date.now();
+  const maxDays = options.retentionMaxDays ?? RETENTION_MAX_DAYS;
+  const todayIso = new Date(now).toISOString().slice(0, 10);
+  const feedVersion = feedVersionByNetwork[network] ?? null;
+  const prevStopByCode = new Map(prevStops.map((s) => [s.code, s]));
+  const carried = [];
+  const catalogCarried = [];
+  const noScheduleRoutes = [];
+  const carriedCodesByRoute = new Map();
+
+  for (const line of prevLines) {
+    if (line.network !== network) continue;
+    const route = {
+      routeId: line.routeId,
+      label: line.label,
+      name: line.name,
+      network,
+      municipality: line.municipality ?? null,
+      url: line.url ?? null,
+      ...(line.color ? { color: line.color } : {}),
+      ...(line.textColor ? { textColor: line.textColor } : {}),
+    };
+    const prev = prevDocs.get(line.routeId);
+    const withinWindow =
+      prev?.retained?.since === undefined ||
+      daysBetweenYmd(prev.retained.since, todayIso) <= maxDays;
+    const usable =
+      prev &&
+      Array.isArray(prev.services) &&
+      Array.isArray(prev.trips) &&
+      prev.trips.length > 0 &&
+      Array.isArray(prev.directions) &&
+      !prev.noSchedule &&
+      withinWindow;
+
+    if (usable) {
+      const retained = prev.retained ?? {
+        since: todayIso,
+        ...(feedVersion ? { feedVersion } : {}),
+      };
+      artifacts.lineDocs.set(line.routeId, {
+        routeId: line.routeId,
+        label: line.label,
+        name: line.name,
+        network,
+        municipality: prev.municipality ?? line.municipality ?? null,
+        url: prev.url ?? line.url ?? null,
+        ...(line.color ? { color: line.color } : {}),
+        ...(line.textColor ? { textColor: line.textColor } : {}),
+        directions: prev.directions,
+        services: prev.services,
+        trips: prev.trips,
+        retained,
+      });
+      artifacts.lines.push({ ...route });
+      carried.push(line.routeId);
+      carriedCodesByRoute.set(line.routeId, { route, codes: docStopCodes(prev), prev });
+    } else if (prev?.noSchedule) {
+      // red que ya estaba en modo catálogo: el doc se conserva VERBATIM (calendarEnd,
+      // frecuencias indicativas y direcciones intactas) — su mensaje de feed caducado
+      // sigue siendo el estado honesto
+      artifacts.lineDocs.set(line.routeId, prev);
+      artifacts.lines.push({ ...route, noSchedule: true });
+      catalogCarried.push(line.routeId);
+      carriedCodesByRoute.set(line.routeId, { route, codes: docStopCodes(prev), prev });
+    } else {
+      // sin doc previo (o retención caducada): catálogo feed-unavailable — la línea
+      // existe sin horarios; sin doc no hay paradas que reinyectar
+      artifacts.lineDocs.set(line.routeId, {
+        ...route,
+        directions: [],
+        noSchedule: {
+          reason: 'feed-unavailable',
+          calendarEnd: null,
+          feedVersions: feedVersion ? [feedVersion] : [],
+        },
+      });
+      artifacts.lines.push({ ...route, noSchedule: true });
+      noScheduleRoutes.push(line.routeId);
+    }
+  }
+
+  injectRetainedStops(artifacts, carriedCodesByRoute, prevStopByCode);
+  recountInjectedArtifacts(artifacts);
+  const c = artifacts.counts;
+  const retention = c.retention ?? { carried: [], noSchedule: [] };
+  c.retention = {
+    carried: [...retention.carried, ...carried],
+    noSchedule: [...(retention.noSchedule ?? []), ...noScheduleRoutes],
+    ...(catalogCarried.length > 0 ? { catalogCarried } : {}),
+  };
+  return { carried, catalogCarried, noSchedule: noScheduleRoutes };
 }
 
 export function validateArtifacts(artifacts) {
@@ -3036,6 +3174,21 @@ function parseArgs(argv) {
   };
 }
 
+// Metadata/descarga de un feed: reintenta errores transitorios (un blip de red no debe
+// degradar la run a retención de feed); los duros (403/404) fallan rápido tras 2
+// reintentos baratos y el feed se declara no disponible → retención a nivel de feed
+async function withFeedRetries(label, op, attempts = 3) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await op();
+    } catch (error) {
+      if (attempt >= attempts) throw error;
+      console.warn(`${label}: fallo (intento ${attempt}/${attempts}), reintentando...`);
+      await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+    }
+  }
+}
+
 export async function main(argv = process.argv) {
   const opts = parseArgs(argv);
   const started = Date.now();
@@ -3049,47 +3202,73 @@ export async function main(argv = process.argv) {
   }
 
   const itemMetas = {};
+  // red -> motivo del fallo (item retirado con 403, dataset muerto, red...): la run NO se
+  // tumba — esa red se conserva de la última publicación (carryUnavailableFeed) y el
+  // resto se refresca con normalidad
+  const unavailable = {};
   const napKey = napApiKey();
   for (const feed of FEEDS) {
-    if (feed.source === 'nap') {
-      if (!napKey) {
-        if (opts.dryRun && opts.skipDownload) {
-          itemMetas[feed.network] = { id: null, modified: null, size: null, name: null };
-          console.warn(
-            'AVISO: sin NAP_API_KEY; dry-run local sin meta del NAP (short-circuit no verificable).',
-          );
-          continue;
+    try {
+      if (feed.source === 'nap') {
+        if (!napKey) {
+          if (opts.dryRun && opts.skipDownload) {
+            itemMetas[feed.network] = { id: null, modified: null, size: null, name: null };
+            console.warn(
+              'AVISO: sin NAP_API_KEY; dry-run local sin meta del NAP (short-circuit no verificable).',
+            );
+            continue;
+          }
+          throw new Error('Falta NAP_API_KEY (env o .dev.vars) para el feed ' + feed.network);
         }
-        throw new Error('Falta NAP_API_KEY (env o .dev.vars) para el feed ' + feed.network);
+        itemMetas[feed.network] = await withFeedRetries(`feed ${feed.network}`, () =>
+          fetchNapItemMeta(feed, napKey),
+        );
+        console.log(
+          `nap ${feed.network}: fichero=${itemMetas[feed.network].id} actualizado=${itemMetas[feed.network].modified} tamaño=${mb(itemMetas[feed.network].size ?? 0)}`,
+        );
+      } else {
+        itemMetas[feed.network] = await withFeedRetries(`feed ${feed.network}`, () =>
+          fetchItemMeta(feed),
+        );
+        console.log(
+          `item ${feed.network}: modified=${itemMetas[feed.network].modified} size=${mb(itemMetas[feed.network].size ?? 0)}`,
+        );
       }
-      itemMetas[feed.network] = await fetchNapItemMeta(feed, napKey);
-      console.log(
-        `nap ${feed.network}: fichero=${itemMetas[feed.network].id} actualizado=${itemMetas[feed.network].modified} tamaño=${mb(itemMetas[feed.network].size ?? 0)}`,
-      );
-    } else {
-      itemMetas[feed.network] = await fetchItemMeta(feed);
-      console.log(
-        `item ${feed.network}: modified=${itemMetas[feed.network].modified} size=${mb(itemMetas[feed.network].size ?? 0)}`,
+    } catch (error) {
+      // fallo de FUENTE (metadata): p. ej. el item de ArcGIS del metro retirado con 403
+      // el 2026-12-17. El feed queda como no disponible y la run continúa con el resto
+      unavailable[feed.network] = String(error?.message ?? error);
+      itemMetas[feed.network] = { id: null, modified: null, size: null, name: null };
+      console.warn(
+        `::warning::feed ${feed.network} no disponible (${unavailable[feed.network]}); se conservarán sus artefactos de la última publicación`,
       );
     }
   }
 
+  let prevMeta = null;
   let prevShapesCount = null;
   let prevFeedVersions = {};
   if (!opts.dryRun) {
     const metaRaw = await kvGet(cfg, token, KV_KEYS.META);
     if (metaRaw) {
-      const meta = JSON.parse(metaRaw);
-      prevShapesCount = typeof meta.shapes?.count === 'number' ? meta.shapes.count : null;
+      prevMeta = JSON.parse(metaRaw);
+      prevShapesCount = typeof prevMeta.shapes?.count === 'number' ? prevMeta.shapes.count : null;
       // versiones del feed de la run anterior: fechan los docs retenidos (de qué
       // publicación son los horarios que se conservan)
       prevFeedVersions = Object.fromEntries(
-        FEEDS.map((f) => [f.network, meta.versions?.[f.network]?.feedVersions?.[0] ?? null]),
+        FEEDS.map((f) => [f.network, prevMeta.versions?.[f.network]?.feedVersions?.[0] ?? null]),
       );
       if (!opts.force) {
-        const unchanged = FEEDS.every(
-          (f) => meta.versions?.[f.network]?.itemModified === itemMetas[f.network].modified,
-        );
+        const unchanged = FEEDS.every((f) => {
+          // feed caído esta run: forzar refresco para grabar el estado (unavailable en
+          // crtm:meta + docs marcados retained) aunque el resto no haya cambiado
+          if (unavailable[f.network]) return false;
+          const prev = prevMeta.versions?.[f.network];
+          // volvió de una caída: refrescar aunque el modified coincida, para
+          // regenerar docs frescos y retirar la marca unavailable
+          if (prev?.unavailable) return false;
+          return prev?.itemModified === itemMetas[f.network].modified;
+        });
         if (unchanged) {
           console.log('Sin cambios en los feeds desde el último refresco; no se escribe nada.');
           return;
@@ -3097,17 +3276,35 @@ export async function main(argv = process.argv) {
       }
     }
   }
+  const prevVersions = prevMeta?.versions ?? {};
 
   await fsp.mkdir(opts.dir, { recursive: true });
   const zips = {};
   for (const feed of FEEDS) {
-    const zip = opts.skipDownload
-      ? await loadLocalZip(feed, opts.dir)
-      : feed.source === 'nap'
-        ? await fetchNapZip(feed, opts.dir, napKey)
-        : await fetchZip(feed, opts.dir);
-    zips[feed.network] = zip;
-    console.log(`zip ${feed.network}: ${mb(zip.buf.length)} (${zip.file})`);
+    // ya declarado no disponible en la fase de metadata: no hay nada que descargar
+    if (unavailable[feed.network]) continue;
+    try {
+      const zip = opts.skipDownload
+        ? await loadLocalZip(feed, opts.dir)
+        : feed.source === 'nap'
+          ? await withFeedRetries(`descarga ${feed.network}`, () =>
+              fetchNapZip(feed, opts.dir, napKey),
+            )
+          : await withFeedRetries(`descarga ${feed.network}`, () => fetchZip(feed, opts.dir));
+      zips[feed.network] = zip;
+      console.log(`zip ${feed.network}: ${mb(zip.buf.length)} (${zip.file})`);
+    } catch (error) {
+      unavailable[feed.network] = String(error?.message ?? error);
+      console.warn(
+        `::warning::descarga ${feed.network} fallida (${unavailable[feed.network]}); se conservan sus artefactos de la última publicación`,
+      );
+    }
+  }
+  const unavailableNetworks = FEEDS.map((f) => f.network).filter((n) => unavailable[n]);
+  if (unavailableNetworks.length > 0) {
+    console.warn(
+      `::warning::feeds no disponibles: ${unavailableNetworks.join(', ')} → retención a nivel de feed (líneas/paradas/geometría de la última publicación, horarios marcados)`,
+    );
   }
 
   console.log('Postes (municipios por código de estación) + nombres de municipios...');
@@ -3187,6 +3384,7 @@ export async function main(argv = process.argv) {
   const todayYmd = madridTodayYmd();
   let cercaniasGrouping = null;
   for (const feedDef of FEEDS) {
+    if (!zips[feedDef.network]) continue; // feed no disponible: sin zip no hay nada que parsear
     console.log(`Parseando GTFS ${feedDef.network}...`);
     let files = extractGtfsFiles(zips[feedDef.network].buf);
     if (feedDef.destFromTripTerminal) {
@@ -3263,6 +3461,64 @@ export async function main(argv = process.argv) {
     }
   }
 
+  // Retención a NIVEL DE FEED: sin fuente no hay routes.txt que declare el universo de la
+  // red → se toma del lines:all previo de KV (label/routeId/name/color por línea) y se
+  // recuperan sus docs de KV para conservarlos (carryUnavailableFeed, después de
+  // buildArtifacts/applyRetention)
+  let prevLinesAll = [];
+  if (unavailableNetworks.length > 0) {
+    if (token) {
+      const linesRaw = await kvGet(cfg, token, KV_KEYS.LINES_ALL);
+      try {
+        const parsed = linesRaw ? JSON.parse(linesRaw) : null;
+        prevLinesAll = Array.isArray(parsed?.lines) ? parsed.lines : [];
+      } catch {
+        prevLinesAll = [];
+      }
+      if (prevLinesAll.length === 0) {
+        console.warn(
+          'AVISO: lines:all previo ausente/ilegible; las redes no disponibles no aparecerán esta run',
+        );
+      }
+      const feedRoutes = prevLinesAll
+        .filter((l) => unavailableNetworks.includes(l.network))
+        .map((l) => l.routeId);
+      let recovered = 0;
+      for (const routeId of feedRoutes) {
+        if (prevDocs.has(routeId)) continue;
+        const raw = await kvGet(cfg, token, `${KV_KEYS.LINE_PREFIX}${routeId}`);
+        if (!raw) continue;
+        try {
+          const doc = JSON.parse(raw);
+          if (doc?.routeId === routeId) {
+            prevDocs.set(routeId, doc);
+            recovered++;
+          }
+        } catch {
+          // doc ilegible: se tratará como ausente (catálogo feed-unavailable)
+        }
+      }
+      console.log(
+        `Retención de feed: ${feedRoutes.length} línea(s) de ${unavailableNetworks.join(', ')} en el lines:all previo, ${recovered} docs recuperados de KV`,
+      );
+      if (prevStops.length === 0 && prevDocs.size > 0) {
+        const stopsRaw = await kvGet(cfg, token, KV_KEYS.STOPS_ALL);
+        if (stopsRaw) {
+          try {
+            const parsed = JSON.parse(stopsRaw);
+            if (Array.isArray(parsed)) prevStops = parsed;
+          } catch {
+            // stops previos ilegibles: sin reinyección de paradas
+          }
+        }
+      }
+    } else {
+      console.warn(
+        'Sin token: feeds no disponibles sin artefactos previos (esas redes no aparecerán esta run).',
+      );
+    }
+  }
+
   console.log('Construyendo artefactos (stops/lines/horarios por línea)...');
   const artifacts = buildArtifacts(feeds, munisByStopCode, {
     catalogNetworks: new Set(staleNetworks),
@@ -3272,6 +3528,22 @@ export async function main(argv = process.argv) {
     stops: prevStops,
     feedVersionByNetwork: prevFeedVersions,
   });
+  // Redes con fuente caída: conservar su universo de la última publicación (docs
+  // marcados retained / catálogo verbatim / catálogo feed-unavailable según lo que haya)
+  for (const network of unavailableNetworks) {
+    const feedCarry = carryUnavailableFeed(artifacts, network, {
+      lines: prevLinesAll,
+      docs: prevDocs,
+      stops: prevStops,
+      feedVersionByNetwork: prevFeedVersions,
+    });
+    console.log(
+      `Retención de feed ${network}: ${feedCarry.carried.length} doc(s) con horario de la última publicación (retained)` +
+        `${feedCarry.catalogCarried.length > 0 ? `, ${feedCarry.catalogCarried.length} de catálogo conservados verbatim` : ''}` +
+        `${feedCarry.noSchedule.length > 0 ? `, ${feedCarry.noSchedule.length} sin doc previo → catálogo feed-unavailable` : ''}`,
+    );
+  }
+  if (unavailableNetworks.length > 0) artifacts.counts.unavailableFeeds = unavailableNetworks;
   const c = artifacts.counts;
   if (cercaniasGrouping) c.cercaniasGrouping = cercaniasGrouping;
   if (c.retention && (c.retention.carried.length > 0 || c.retention.noSchedule.length > 0)) {
@@ -3351,8 +3623,13 @@ export async function main(argv = process.argv) {
 
   // Geometrías de líneas retenidas: no se regeneran (el feed no trae sus trips) pero NO se
   // purgan — el objeto R2 de la última generación sigue sirviendo el recorrido. Se listan
-  // las claves ANTES de la validación para que el suelo relativo cuente el bucket real
-  const retainedRouteIds = new Set(c.retention?.carried ?? []);
+  // las claves ANTES de la validación para que el suelo relativo cuente el bucket real.
+  // Incluye las de feeds caídos conservados por carryUnavailableFeed (retained y docs de
+  // catálogo verbatim)
+  const retainedRouteIds = new Set([
+    ...(c.retention?.carried ?? []),
+    ...(c.retention?.catalogCarried ?? []),
+  ]);
   const routeIdOfShapeKey = (key) => key.slice(SHAPES.OBJECT_PREFIX.length, -'.json'.length);
   let existingShapeKeys = [];
   let protectedShapeKeys = new Set();
@@ -3489,19 +3766,38 @@ export async function main(argv = process.argv) {
     versions: Object.fromEntries(
       FEEDS.map((f) => [
         f.network,
-        {
-          itemModified: itemMetas[f.network].modified,
-          zipBytes: zips[f.network].buf.length,
-          feedVersions: c.feedVersions[f.network] ?? [],
-          // feeds en modo catálogo (calendario caducado): sus líneas/paradas están en los
-          // artefactos pero sin horarios; se registran para que el short-circuit por
-          // `modified` siga funcionando
-          ...(staleCalendarEnd[f.network] !== undefined
-            ? {
-                catalogOnly: `calendario caducado (${staleCalendarEnd[f.network] ?? 'sin fechas'})`,
-              }
-            : {}),
-        },
+        unavailable[f.network]
+          ? {
+              // fuente caída esta run: los docs de la red se conservaron de la última
+              // publicación (counts.retention / unavailableFeeds). itemModified = último
+              // visto: cuando la fuente vuelva, cualquier cambio — o la marca
+              // unavailable — fuerza refresco completo y los docs se regeneran solos
+              itemModified: prevVersions[f.network]?.itemModified ?? null,
+              zipBytes: prevVersions[f.network]?.zipBytes ?? null,
+              feedVersions: prevVersions[f.network]?.feedVersions ?? [],
+              ...(prevVersions[f.network]?.catalogOnly
+                ? { catalogOnly: prevVersions[f.network].catalogOnly }
+                : {}),
+              unavailable: {
+                since:
+                  prevVersions[f.network]?.unavailable?.since ??
+                  new Date().toISOString().slice(0, 10),
+                reason: unavailable[f.network],
+              },
+            }
+          : {
+              itemModified: itemMetas[f.network].modified,
+              zipBytes: zips[f.network].buf.length,
+              feedVersions: c.feedVersions[f.network] ?? [],
+              // feeds en modo catálogo (calendario caducado): sus líneas/paradas están en los
+              // artefactos pero sin horarios; se registran para que el short-circuit por
+              // `modified` siga funcionando
+              ...(staleCalendarEnd[f.network] !== undefined
+                ? {
+                    catalogOnly: `calendario caducado (${staleCalendarEnd[f.network] ?? 'sin fechas'})`,
+                  }
+                : {}),
+            },
       ]),
     ),
     generatedAt: new Date().toISOString(),

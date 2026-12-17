@@ -90,6 +90,7 @@ describe('noScheduleSummary (noScheduleData compartido por schedule y arrivals)'
       networks: ['metro'],
       calendarEnd: '20260527',
       feedVersions: ['v1', 'v2'],
+      feedUnavailable: false,
     });
   });
 
@@ -103,8 +104,44 @@ describe('noScheduleSummary (noScheduleData compartido por schedule y arrivals)'
       networks: ['interurban'],
       calendarEnd: null,
       feedVersions: [],
+      feedUnavailable: false,
     });
     expect(noScheduleSummary(docs, '4_12', '999')).toBeNull();
+  });
+
+  it('feedUnavailable: true cuando la red cayó por fuente inaccesible (retención de feed), no por caducidad', () => {
+    const docs = [
+      // red con horarios retenidos (fuente caída con doc previo): NO cuenta como
+      // feed-unavailable — sus horarios se sirven stale vía data.retained
+      doc({
+        routeId: '8__223___',
+        label: '223',
+        network: 'interurban',
+        directions: [{ id: 0, headsign: 'X', stops: ['09568'] }],
+        retained: { since: '2026-12-17', feedVersion: '20261205' },
+      }),
+      // red caída SIN doc previo: catálogo feed-unavailable
+      doc({
+        routeId: 'x_61',
+        label: '61',
+        network: 'interurban',
+        directions: [{ id: 0, headsign: 'X', stops: ['09568'] }],
+        noSchedule: { reason: 'feed-unavailable', calendarEnd: null, feedVersions: ['20261205'] },
+      }),
+    ];
+
+    const summary = noScheduleSummary(docs, '09568');
+    expect(summary?.feedUnavailable).toBe(true);
+    expect(summary?.networks).toEqual(['interurban']);
+    expect(noScheduleMessage(summary!)).toContain('no está accesible ahora mismo');
+
+    // sin reason (caducidad clásica) el mensaje sigue siendo el de feed caducado
+    const caducado = noScheduleSummary(
+      [catalogDoc('1', 'metro', ['4_12'], '20260527', ['v1'])],
+      '4_12',
+    );
+    expect(caducado?.feedUnavailable).toBe(false);
+    expect(noScheduleMessage(caducado!)).toContain('está caducado');
   });
 
   it('null cuando ninguna línea de la parada está en catálogo', () => {
@@ -116,12 +153,22 @@ describe('noScheduleSummary (noScheduleData compartido por schedule y arrivals)'
 
   it('noScheduleMessage formatea calendarEnd DD/MM/YYYY solo si existe', () => {
     expect(
-      noScheduleMessage({ networks: ['metro'], calendarEnd: '20260527', feedVersions: [] }),
+      noScheduleMessage({
+        networks: ['metro'],
+        calendarEnd: '20260527',
+        feedVersions: [],
+        feedUnavailable: false,
+      }),
     ).toBe(
       'Sin horarios disponibles: el feed GTFS de esta red está caducado (calendario publicado hasta 27/05/2026)',
     );
-    expect(noScheduleMessage({ networks: ['metro'], calendarEnd: null, feedVersions: [] })).toBe(
-      'Sin horarios disponibles: el feed GTFS de esta red está caducado',
-    );
+    expect(
+      noScheduleMessage({
+        networks: ['metro'],
+        calendarEnd: null,
+        feedVersions: [],
+        feedUnavailable: false,
+      }),
+    ).toBe('Sin horarios disponibles: el feed GTFS de esta red está caducado');
   });
 });

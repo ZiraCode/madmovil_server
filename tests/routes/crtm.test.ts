@@ -543,7 +543,12 @@ describe('GET /crtm/lines/timetable/:id', () => {
 // Red en modo catálogo (feed stale, p. ej. Metro M4): líneas/estaciones/geometría visibles
 // pero sin horarios oficiales — schedule/timetable responden 200 con flag explícito
 describe('modo catálogo: red sin horarios (feed stale)', () => {
-  function envCatalog() {
+  function envCatalog(
+    lineNoSchedule: { calendarEnd: string | null; feedVersions: string[]; reason?: string } = {
+      calendarEnd: '20260527',
+      feedVersions: ['20250527'],
+    },
+  ) {
     const kv = mockKV();
     kv.set(
       CRTM_CONFIG.CACHE_KEYS.STOPS_ALL,
@@ -590,7 +595,7 @@ describe('modo catálogo: red sin horarios (feed stale)', () => {
         url: null,
         color: '58ABE8',
         textColor: 'FFFFFF',
-        noSchedule: { calendarEnd: '20260527', feedVersions: ['20250527'] },
+        noSchedule: lineNoSchedule,
         directions: [
           { id: 0, headsign: 'Valdecarros', stops: ['4_263', '4_250', '4_261'] },
           { id: 1, headsign: 'Pinar de Chamartín', stops: ['4_261', '4_250', '4_263'] },
@@ -650,6 +655,7 @@ describe('modo catálogo: red sin horarios (feed stale)', () => {
       networks: ['metro'],
       calendarEnd: '20260527',
       feedVersions: ['20250527'],
+      feedUnavailable: false,
     });
     expect(body.message).toContain('27/05/2026');
     vi.useRealTimers();
@@ -685,6 +691,26 @@ describe('modo catálogo: red sin horarios (feed stale)', () => {
       'Valdecarros',
       'Pinar de Chamartín',
     ]);
+  });
+
+  it('feed-unavailable (retención de feed sin doc previo): timetable distingue "fuente no accesible" del caducado', async () => {
+    const env = envCatalog({
+      reason: 'feed-unavailable',
+      calendarEnd: null,
+      feedVersions: ['20250527'],
+    });
+    const res = await app.request('/crtm/lines/timetable/4__1_____', {}, env);
+
+    expect(res.status).toBe(200);
+    const body = await jsonBody(res);
+    expect(body.message).toContain('no está accesible ahora mismo');
+    const line = body.data.lines[0];
+    expect(line.noSchedule).toEqual({
+      reason: 'feed-unavailable',
+      calendarEnd: null,
+      feedVersions: ['20250527'],
+    });
+    expect(line.first ?? line.directions[0].first).toBeNull();
   });
 
   it('timetable de catálogo con indicativeFreq: bandas aproximadas por dirección, nunca horarios', async () => {
@@ -1342,6 +1368,7 @@ describe('GET /crtm/stops/schedule/:stopCode?date= (modo fecha: día completo)',
       networks: ['metro'],
       calendarEnd: '20260527',
       feedVersions: ['20250527'],
+      feedUnavailable: false,
     });
     expect(body.message).toContain('27/05/2026');
   });
