@@ -11,6 +11,7 @@ import { widgetDestinations, type WidgetDestinations } from './crtm-schedule';
 import { CRTM_CONFIG } from './config';
 import { CROSS_REQUEST_PROMISE_MESSAGE, isCrossRequestPromiseError } from './cross-request';
 import { getCachedArtifact, createArtifactMemo } from './kv-cache';
+import { crtmCodeNetwork } from './search';
 
 export class CRTMDataUnavailableError extends Error {
   constructor() {
@@ -263,14 +264,25 @@ function getLineDocsByRouteIds(env: Env, routeIds: string[]): Promise<CRTMLineDo
 }
 
 /**
- * Docs de línea que sirven una parada: labels de la parada → todos los routeIds con ese label
- * Los labels están duplicados entre redes (p. ej. '1' interurbana y urbana): se cargan todos
- * los docs y computeStopDepartures filtra por presencia real del código de parada en los trips
+ * Docs de línea que sirven una parada: labels de la parada → routeIds con ese label en SU red.
+ * Los labels están duplicados entre redes (el '1' es metro, ML, interurbana y 26 urbanas): el
+ * código namespacelado (4_/10_/r_) fija la red y el numérico es de bus (interurbana + urbana).
+ * Dentro del bus el label sigue siendo ambiguo entre municipios: se cargan todos esos docs y
+ * computeStopDepartures filtra por presencia real del código de parada en los trips
  */
 export async function getCRTMStopLineDocs(env: Env, stop: CRTMStop): Promise<CRTMLineDoc[]> {
   const all = await getCRTMLinesAll(env);
   const labels = new Set(stop.lines);
-  const routeIds = all.lines.filter((l) => labels.has(l.label)).map((l) => l.routeId);
+  const fixedNetwork = crtmCodeNetwork(stop.code);
+  const routeIds = all.lines
+    .filter(
+      (l) =>
+        labels.has(l.label) &&
+        (fixedNetwork !== null
+          ? l.network === fixedNetwork
+          : l.network === 'interurban' || l.network === 'urban'),
+    )
+    .map((l) => l.routeId);
   return getLineDocsByRouteIds(env, routeIds);
 }
 

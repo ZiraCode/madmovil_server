@@ -148,20 +148,22 @@ crtm.get('/stops/search', async (c) => {
       }
     }
 
-    // Índice normalizado del artefacto (memoizado junto a él): sin él, hasta 3 normalizeText
-    // por parada en cada request (~8k paradas)
-    const stopIndex = crtmStopIndex(await getCRTMStops(c.env));
+    const allStops = await getCRTMStops(c.env);
     // Grado de accesibilidad (crtm:accessibility, opcional): por parada + una fecha a
     // nivel data (ANDROID_PETICIONES.md §6)
     const accMap = await getAccessibilityMap(c.env);
 
     let results: CRTMStop[] = [];
     if (stopIdQuery) {
-      const entry = stopIndex.find((e) => e.stop.code === stopIdQuery);
-      if (entry) {
-        results = [entry.stop];
+      const match = allStops.find((s) => s.code === stopIdQuery);
+      if (match) {
+        results = [match];
       }
     } else if (nameQuery) {
+      // Índice normalizado del artefacto (memoizado junto a él): sin él, hasta 3 normalizeText
+      // por parada en cada request (~8k paradas). Solo para texto: construirlo en frío cuesta
+      // más que todo el resto de la ruta y el SSR de las fichas busca siempre por stopId
+      const stopIndex = crtmStopIndex(allStops);
       const normalizedQuery = normalizeText(nameQuery);
       if (/^\d+$/.test(normalizedQuery)) {
         const boundary = new RegExp(`(?:^|\\D)${normalizedQuery}(?:\\D|$)`);
