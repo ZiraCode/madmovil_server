@@ -81,9 +81,7 @@ stops.get('/search', async (c) => {
       }
     }
 
-    // Índice normalizado del caché (memoizado junto al artefacto): sin él, normalizeText
-    // por parada en cada request
-    const stopIndex = emtStopIndex(await getCachedStops(c.env));
+    const allStops = await getCachedStops(c.env);
     // Grado de accesibilidad (crtm:accessibility, opcional): por parada + una fecha a
     // nivel data (ANDROID_PETICIONES.md §6)
     const accMap = await getAccessibilityMap(c.env);
@@ -92,13 +90,16 @@ stops.get('/search', async (c) => {
 
     // Búsqueda por stopId (exacta)
     if (stopIdQuery) {
-      const entry = stopIndex.find((e) => e.stop.stopId === stopIdQuery);
-      if (entry) {
-        results = [entry.stop];
+      const match = allStops.find((s) => s.stopId === stopIdQuery);
+      if (match) {
+        results = [match];
       }
     }
     // Búsqueda por nombre (parcial, normalizada)
     else if (nameQuery) {
+      // Índice normalizado del caché (memoizado junto al artefacto): sin él, normalizeText
+      // por parada en cada request. Solo para texto: por stopId no hace falta construirlo
+      const stopIndex = emtStopIndex(allStops);
       const normalizedQuery = normalizeText(nameQuery);
 
       results = stopIndex.filter((e) => e.name.includes(normalizedQuery)).map((e) => e.stop);

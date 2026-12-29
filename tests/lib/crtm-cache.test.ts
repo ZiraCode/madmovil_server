@@ -98,6 +98,58 @@ describe('memoización por isolate de artefactos CRTM (WeakMap por binding KV)',
   });
 });
 
+describe('getCRTMStopLineDocs carga solo los docs de la red de la parada', () => {
+  // el label '1' existe a la vez en las cinco redes: cada parada debe leer solo las suyas
+  const LINES = [
+    { routeId: '4__1___', network: 'metro' },
+    { routeId: '10__1___', network: 'ml' },
+    { routeId: '10T_1', network: 'cercanias' },
+    { routeId: '8__1___', network: 'interurban' },
+    { routeId: '9__1__005_', network: 'urban' },
+    { routeId: '9__1__065_', network: 'urban' },
+  ];
+
+  function envSharedLabel() {
+    const kv = mockKV();
+    kv.set(
+      CRTM_CONFIG.CACHE_KEYS.LINES_ALL,
+      JSON.stringify({
+        count: LINES.length,
+        lines: LINES.map((l) => ({ ...l, label: '1', name: 'L1', municipality: null, url: null })),
+      }),
+    );
+    for (const l of LINES) {
+      kv.set(`${CRTM_CONFIG.CACHE_KEYS.LINE_PREFIX}${l.routeId}`, JSON.stringify(l));
+    }
+    return { env: mockEnv(kv), kv };
+  }
+
+  it.each([
+    ['4_12', ['4__1___']],
+    ['10_5', ['10__1___']],
+    ['r_18000', ['10T_1']],
+    ['09568', ['8__1___', '9__1__005_', '9__1__065_']],
+  ])('parada %s → %j', async (code, expected) => {
+    const { env, kv } = envSharedLabel();
+    const docs = await getCRTMStopLineDocs(env, {
+      code,
+      name: 'Parada de prueba',
+      address: null,
+      lat: null,
+      lon: null,
+      zone: null,
+      municipality: null,
+      lines: ['1'],
+    });
+
+    expect(docs.map((d) => d.routeId)).toEqual(expected);
+    const prefix = CRTM_CONFIG.CACHE_KEYS.LINE_PREFIX;
+    expect(kv.getCalls.filter((k) => k.startsWith(prefix))).toEqual(
+      expected.map((id) => `${prefix}${id}`),
+    );
+  });
+});
+
 describe('valor vacío en una clave CRTM (D-1): 503 CRTMDataUnavailableError, no 500 de JSON corrupto', () => {
   it('getCRTMStops con crtm:stops:all como cadena vacía rechaza con CRTMDataUnavailableError', async () => {
     const kv = mockKV();
